@@ -166,7 +166,7 @@ const QUOTA_RESCUE_LARGE_BYTES = 19_000_000; // >70%: defer above Bale cap size
 const QUOTA_RESCUE_SMALL_BYTES = 5 * 1024 * 1024; // >90%: only <=5MB media now
 const FANOUT_BATCH = 10; // copyMessages ids per request (parts/album)
 const FANOUT_PARALLEL = 3; // recipients copied concurrently
-const SWEEP_PARALLEL = 4; // getChannelDifference RPCs in flight (one conn)
+const SWEEP_PARALLEL = 6; // one wave per sweep batch (~6 locked/10), flood-guarded
 const MONITOR_CONN_MAX_AGE_MS = 90_000; // reopen before idle transport dies
 const BALE_POLL_SLOW_MS = 300_000; // webhook healthy: poll every 5 min
 const BALE_POLL_FAST_WINDOW_MS = 600_000; // poll found updates: stay fast 10m
@@ -1964,8 +1964,10 @@ export class MtProtoState {
       recipients.map((r) => `${r.id}:${r.status}`).join(","));
     return true;
   }
-  // channels.readHistory for delivered posts, batched over one
-  // connection. Failures retry with backoff and never affect delivery.
+  // channels.readHistory for delivered posts: batched (coalesce
+  // window preserved), over the persistent monitoring connection
+  // (no fresh connection), parallel cap 4. Failures retry with
+  // backoff and never affect delivery.
   async processReadMarks() {
     const pending = await this.readPending();
     const now = Date.now();
@@ -1973,29 +1975,35 @@ export class MtProtoState {
     if (!due.length) return false;
     const channels = await this.channels();
     const byId = new Map(channels.map((c) => [String(c.id), c]));
-    const r = await this.resolveDcAuth(null);
-    const conn = await MtConnection.open(null, {
-      auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
-    });
+    const conn = await this.openMonitorConnection();
+    let flooded = false;
     try {
-      for (const [channelId, v] of due) {
-        const ch = byId.get(channelId);
-        if (!ch) { delete pending[channelId]; continue; }
-        try {
-          await conn.call(encodeReadHistory(ch.id, ch.accessHash, v.maxId),
-            { decode: parseBool, timeoutMs: 25_000 });
-          delete pending[channelId];
-          console.log("channel marked read", channelId, "max_id", v.maxId);
-        } catch (err) {
-          v.attempts = (v.attempts || 0) + 1;
-          v.readyAt = Date.now() + Math.min(600_000, 30_000 * 2 ** Math.min(v.attempts, 5));
-          console.error("readHistory failed", channelId,
-            String((err && err.message) || err).slice(0, 120));
-          if (/FLOOD/.test(String(err.message))) break;
-        }
+      for (let i = 0; i < due.length && !flooded; i += 4) {
+        const wave = due.slice(i, i + 4);
+        await Promise.all(wave.map(async ([channelId, v]) => {
+          const ch = byId.get(channelId);
+          if (!ch) { delete pending[channelId]; return; }
+          try {
+            await conn.call(encodeReadHistory(ch.id, ch.accessHash, v.maxId),
+              { decode: parseBool, timeoutMs: 25_000 });
+            // A newer delivery may have raised maxId meanwhile.
+            if (pending[channelId] && pending[channelId].maxId <= v.maxId) {
+              delete pending[channelId];
+            }
+            console.log("channel marked read", channelId, "max_id", v.maxId);
+          } catch (err) {
+            v.attempts = (v.attempts || 0) + 1;
+            v.readyAt = Date.now() + Math.min(600_000, 30_000 * 2 ** Math.min(v.attempts, 5));
+            console.error("readHistory failed", channelId,
+              String((err && err.message) || err).slice(0, 120));
+            if (/FLOOD/.test(String(err.message))) flooded = true;
+            if (/transport|timeout|closed/i.test(String(err.message))) {
+              this.dropMonitorConnection(conn);
+            }
+          }
+        }));
       }
     } finally {
-      conn.close();
       this.readPendingDirty = true;
       await this.flushBatchedState(true).catch(() => {});
     }
@@ -3156,7 +3164,17 @@ export class MtProtoState {
     return this.claimOnce(`upd:${platform}:${updateId}`);
   }
 
+  // Serializes enqueue/dedupe while monitor RPC paths run in
+  // parallel: getDifference, sweep and Saved fetch concurrently,
+  // but acceptance (seen/queued checks + enqueue) is one-at-a-time
+  // in arrival order, so no post can be enqueued twice.
   async acceptMessages(messages) {
+    const run = (this.acceptChain || Promise.resolve())
+      .then(() => this.acceptMessagesInner(messages));
+    this.acceptChain = run.catch(() => {});
+    return run;
+  }
+  async acceptMessagesInner(messages) {
     const baselineSec = this.monitoringBaselineSec(await this.settings());
     const channels = await this.channels();
     const byId = new Map(channels.map((c) => [String(c.id), c]));
@@ -3593,6 +3611,15 @@ export class MtProtoState {
     let conn = null;
     try {
       conn = await this.openMonitorConnection();
+      // Sweep + Saved fetch concurrently with getDifference on the
+      // same persistent connection (independent pts/state); only
+      // acceptance is serialized (acceptMessages lock).
+      const sweepPromise = this.sweepChannels(next, conn).catch((err) =>
+        console.error("channel sweep failed", String(err && err.message || err)));
+      const savedPromise = settings0.savedMonitoring
+        ? this.savedCheck(conn, next).catch((err) =>
+            console.error("saved check failed", String((err && err.message) || err)))
+        : Promise.resolve();
       if (!s.pts || !(s.date || s.stateDate)) {
         const state = await conn.call(encodeGetState(), { decode: parseGetState, timeoutMs: 25_000 });
         Object.assign(next, {
@@ -3635,20 +3662,7 @@ export class MtProtoState {
           next.slicePending = true;
         }
       }
-      // Channel sweep: getDifference does not reliably carry every
-      // channel post, so rotate through locked channels with
-      // getChannelDifference (reused connection) and recover any
-      // post the difference missed. ~1/10 of channels per check (full
-      // sweep ~100s; more would flood Telegram with channel RPCs).
-      await this.sweepChannels(next, conn).catch((err) =>
-        console.error("channel sweep failed", String(err && err.message || err)));
-      // Saved Messages merged into the monitor tick/connection/state
-      // write when both are on: no separate wake, alarm or settings
-      // write. Saved-only mode (monitoring off) keeps its own 10s.
-      if (settings0.savedMonitoring) {
-        await this.savedCheck(conn, next).catch((err) =>
-          console.error("saved check failed", String((err && err.message) || err)));
-      }
+      await Promise.all([sweepPromise, savedPromise]);
       next.lastOk = true;
       next.lastOkAt = Date.now();
       next.error = null;
@@ -4716,7 +4730,7 @@ export class MtProtoState {
   // Materialize one streaming ZIP part (<=15MiB) in memory. CRC is
   // tracked tentatively and committed by the caller only after Bale
   // confirms the part, so a retry recomputes the same bytes.
-  async materializeStreamZipPart(job, partIdx) {
+  async materializeStreamZipPart(job, partIdx, baseCrc = null) {
     const { segments, total } = this.zipSegments(job, { descriptor: true });
     const partSize = job.partSize || PART;
     const start = partIdx * partSize;
@@ -4725,6 +4739,7 @@ export class MtProtoState {
     const crcCommit = new Map();
     const tentative = new Map();
     const crcOf = (i) => tentative.has(i) ? tentative.get(i)
+      : (baseCrc && baseCrc.has(i)) ? baseCrc.get(i)
       : { crc: job.files[i].crc || 0, upTo: job.files[i].crcUpTo || 0 };
     for (const seg of segments) {
       const segSize = seg.data ? seg.data.length : seg.size;
@@ -4759,9 +4774,7 @@ export class MtProtoState {
         }
       }
     }
-    if (!this.streamCrcCommit) this.streamCrcCommit = new Map();
-    this.streamCrcCommit.set(job.id, crcCommit);
-    return { parts, total, partCount: Math.ceil(total / partSize) };
+    return { parts, total, partCount: Math.ceil(total / partSize), crcCommit };
   }
   commitStreamCrc(job) {
     const commit = this.streamCrcCommit && this.streamCrcCommit.get(job.id);
@@ -4957,9 +4970,36 @@ export class MtProtoState {
         const ready = await this.prepareEncrypted(job);
         if (!ready) return false; // chunked encrypt slice done
       }
-      const { parts, partCount } = job.stage === "stream"
-        ? await this.materializeStreamZipPart(job, job.partIdx)
-        : this.zipPartBytes(job, job.partIdx);
+      let parts, partCount, crcCommit = null;
+      if (job.stage === "stream") {
+        // Pipeline: use the part prefetched during the previous
+        // part's Bale upload when it matches; a failed prefetch is
+        // discarded and the part is materialized fresh.
+        const pf = this.partPrefetch && this.partPrefetch.get(job.id);
+        let mat = null;
+        if (pf && pf.kind === "zip" && pf.partIdx === job.partIdx
+            && pf.fb === fb) {
+          this.partPrefetch.delete(job.id);
+          mat = await pf.promise.catch(() => null);
+        }
+        if (!mat) mat = await this.materializeStreamZipPart(job, job.partIdx);
+        ({ parts, partCount, crcCommit } = mat);
+        if (!this.streamCrcCommit) this.streamCrcCommit = new Map();
+        this.streamCrcCommit.set(job.id, crcCommit);
+        // Prefetch next part while this one uploads (max 2 parts in
+        // RAM). CRC base = this part's tentative commit, so the
+        // prefetched bytes/descriptor CRC are exact.
+        if (job.partIdx + 1 < partCount) {
+          if (!this.partPrefetch) this.partPrefetch = new Map();
+          const promise = this.materializeStreamZipPart(
+            job, job.partIdx + 1, crcCommit);
+          promise.catch(() => {});
+          this.partPrefetch.set(job.id,
+            { kind: "zip", partIdx: job.partIdx + 1, fb, promise });
+        }
+      } else {
+        ({ parts, partCount } = this.zipPartBytes(job, job.partIdx));
+      }
       const partTag = `part${String(job.partIdx + 1).padStart(3, "0")}`;
       // Fallback ladder after Bale permission_denied (see
       // isBalePermissionDenied): 1 octet-stream, 2 blocked inner
@@ -5034,6 +5074,7 @@ export class MtProtoState {
             job.partIdx = 0;
             delete job.partSize;
           }
+          if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale zip permission_denied, fallback level",
             job.docFallback, "part", job.partIdx);
           await this.saveJob(job);
@@ -5118,9 +5159,40 @@ export class MtProtoState {
     const partCount = file.sticker && file.size <= BALE_UPLOAD_SAFE_BYTES ? 1 : Math.max(1, Math.ceil(file.size / PART));
     const start = job.partIdx * PART;
     const end = Math.min(file.size, start + PART);
-    const data = job.stage === "stream"
-      ? await this.downloadRange(job, job.fileIdx || 0, start, end)
-      : this.readRange(job, job.fileIdx || 0, start, end);
+    let data;
+    if (job.stage === "stream") {
+      const pf = this.partPrefetch && this.partPrefetch.get(job.id);
+      if (pf && pf.kind === "direct"
+          && pf.fileIdx === (job.fileIdx || 0) && pf.partIdx === job.partIdx) {
+        this.partPrefetch.delete(job.id);
+        data = await pf.promise.catch(() => null);
+      }
+      if (!data) {
+        data = await this.downloadRange(job, job.fileIdx || 0, start, end);
+      }
+      // Pipeline: download the next part/file while this part
+      // uploads to Bale (max 2 parts in RAM).
+      const nextPart = job.partIdx + 1 < partCount
+        ? { fileIdx: job.fileIdx || 0, partIdx: job.partIdx + 1 }
+        : ((job.fileIdx || 0) + 1 < files.length
+          && !files[(job.fileIdx || 0) + 1].sticker
+          ? { fileIdx: (job.fileIdx || 0) + 1, partIdx: 0 } : null);
+      if (nextPart) {
+        const nf = files[nextPart.fileIdx];
+        const nStart = nextPart.partIdx * PART;
+        const nEnd = Math.min(nf.size, nStart + PART);
+        if (nEnd > nStart) {
+          if (!this.partPrefetch) this.partPrefetch = new Map();
+          const promise = this.downloadRange(
+            job, nextPart.fileIdx, nStart, nEnd);
+          promise.catch(() => {});
+          this.partPrefetch.set(job.id,
+            { kind: "direct", ...nextPart, promise });
+        }
+      }
+    } else {
+      data = this.readRange(job, job.fileIdx || 0, start, end);
+    }
     // Upload attempts in preference order. Stickers go as stickers;
     // old-relay evidence: Bale sendSticker accepts static webp and
     // animated tgs, but rejects video webm with HTTP 500 while
@@ -5229,6 +5301,7 @@ export class MtProtoState {
             job.partIdx = 0;
             delete job.partSize;
           }
+          if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale direct permission_denied, fallback level",
             job.docFallback);
           await this.saveJob(job);
@@ -6106,7 +6179,7 @@ export class MtProtoState {
       // of serially before it; awaited before job selection.
       const balePollPromise = this.pollBaleUpdates().catch((err) =>
         console.error("bale poll failed", String((err && err.message) || err)));
-      {
+      const relayPromise = (async () => {
         const baleDownUntil0 = await this.cachedKv("bale-down-until", 0);
         const relayJobs = (await this.listJobs())
           .filter((j) => j.kind === "group-relay"
@@ -6123,8 +6196,8 @@ export class MtProtoState {
           seenLanes.add(j.channelId);
           await this.processRelayNow(j);
         }
-      }
-      await balePollPromise;
+      })().catch((err) => console.error("relay lane failed", String((err && err.message) || err)));
+
       if (!(await this.get("parked-recovery-v2-offset", false))) {
         await this.put("parked-recovery-v2-offset", true);
         await this.recoverParked().catch((err) =>
@@ -6162,6 +6235,7 @@ export class MtProtoState {
         || (j.kind === "fanout"
           && jobs.some((o) => o.id < j.id && o.kind === "fanout"));
       const readyJob = jobs
+        .filter((j) => j.kind !== "group-relay")
         .filter((j) => !this.processingJobs.has(j.id))
         .filter((j) => (j.readyAt || 0) <= now)
         .filter((j) => !(baleDown && (j.stage === "upload" || j.stage === "stream"
@@ -6185,50 +6259,65 @@ export class MtProtoState {
         .some((v) => (v.readyAt || 0) <= now);
       const readOverdue = Object.values(readPending)
         .some((v) => (v.readyAt || 0) <= now - 30_000);
-      // One bounded step per invocation. Monitoring preempts a job step
-      // when due, so the 10s cadence holds even mid-download and during
-      // a Bale outage (new posts keep enqueueing while uploads wait).
+      // Parallel lanes: monitoring and job lanes run concurrently
+      // (network waits overlap; heavy CPU zip stays sequential on
+      // the single JS thread). Relay lane + Bale poll already run
+      // as promises above. Per-channel order: blockedByEarlier +
+      // accept lock.
+      let monitorStep = null;
       if (resyncPending && !floodBlocked
           && (settings.monitoringResync.nextAt || 0) <= now
           && (!resyncAccountDone || !monitorDue)) {
-        await this.monitoringResyncStep();
+        monitorStep = () => this.monitoringResyncStep();
       } else if (s.slicePending && settings.monitoring && resyncAccountDone
-          && !floodBlocked) await this.monitor();
+          && !floodBlocked) monitorStep = () => this.monitor();
       else if (settings.monitoring && resyncAccountDone
           && await this.cachedKv("pending-channel-diff", [])
         .then((p) => p.length && (p[0].readyAt || 0) <= now)) {
-        try { await this.channelDifferenceStep(); }
-        catch (err) {
-          console.error("channel diff recovery failed",
-            String(err && err.message || err));
-          // Keep the pending item for a later retry instead of dropping
-          // the recovery (and the posts behind it) on a transient error.
-          const pending = await this.cachedKv("pending-channel-diff", []);
-          if (pending.length) {
-            pending[0].readyAt = Date.now() + 60_000;
-            await this.put("pending-channel-diff", pending);
+        monitorStep = async () => {
+          try { await this.channelDifferenceStep(); }
+          catch (err) {
+            console.error("channel diff recovery failed",
+              String(err && err.message || err));
+            const pending = await this.cachedKv("pending-channel-diff", []);
+            if (pending.length) {
+              pending[0].readyAt = Date.now() + 60_000;
+              await this.put("pending-channel-diff", pending);
+            }
           }
-        }
-      } else if (monitorDue) await this.monitor();
+        };
+      } else if (monitorDue) monitorStep = () => this.monitor();
       else if (await this.get("channels-refresh", null)) {
-        await this.channelRefreshStep();
+        monitorStep = () => this.channelRefreshStep();
       } else if (settings.monitoring && resyncAccountDone
           && await this.cachedKv("pending-history-recovery", [])
         .then((p) => p.length && (p[0].readyAt || 0) <= now)) {
-        await this.historyRecoveryStep().catch((err) =>
+        monitorStep = () => this.historyRecoveryStep().catch((err) =>
           console.error("history recovery failed", String(err && err.message || err)));
-      } else if (readDue && (!readyJob || readOverdue)) {
-        await this.processReadMarks().catch((err) =>
-          console.error("read marks failed", String(err && err.message || err)));
-      } else if (readyJob) await this.processJobStep(readyJob);
-      else if (await this.processFanoutMem().catch((err) => {
-        console.error("fanout failed", String((err && err.message) || err));
-        return false;
-      })) { /* recipient copies: lowest priority, memory-only */ }
-      else if (readDue) {
-        await this.processReadMarks().catch((err) =>
-          console.error("read marks failed", String(err && err.message || err)));
       }
+      const jobStep = async () => {
+        if (readyJob) { await this.processJobStep(readyJob); return; }
+        if (await this.processFanoutMem().catch((err) => {
+          console.error("fanout failed", String((err && err.message) || err));
+          return false;
+        })) return;
+        if (readDue) {
+          await this.processReadMarks().catch((err) =>
+            console.error("read marks failed", String((err && err.message) || err)));
+        }
+      };
+      await Promise.all([
+        relayPromise, balePollPromise,
+        monitorStep ? monitorStep().catch((err) =>
+          console.error("monitor lane failed", String((err && err.message) || err)))
+          : Promise.resolve(),
+        jobStep().catch((err) =>
+          console.error("job lane failed", String((err && err.message) || err))),
+        (readDue && readOverdue && readyJob)
+          ? this.processReadMarks().catch((err) =>
+              console.error("read marks failed", String((err && err.message) || err)))
+          : Promise.resolve(),
+      ]);
     } catch (err) {
       console.error("tick failed", String((err && err.message) || err));
     } finally {
