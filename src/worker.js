@@ -158,6 +158,8 @@ const BALE_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000];
 const BALE_PERMANENT_MAX_ATTEMPTS = 3;
 const QUOTA_RESCUE_LARGE_BYTES = 19_000_000; // >70%: defer above Bale cap size
 const QUOTA_RESCUE_SMALL_BYTES = 5 * 1024 * 1024; // >90%: only <=5MB media now
+const FANOUT_BATCH = 10; // copyMessages ids per request (parts/album)
+const FANOUT_PARALLEL = 3; // recipients copied concurrently
 const STREAM_PART = PART; // 15MiB download->upload streaming part
 const ALBUM_MEMORY_CAP = BALE_UPLOAD_SAFE_BYTES; // never hold >19MB album in RAM
 // upload.getFile requires offset and limit divisible by 1024 (and in
@@ -252,13 +254,48 @@ export function jobEstimatedBytes(job) {
 }
 export function quotaAllowsJob(job, level) {
   if (!level || !job) return true;
-  if (job.kind === "fanout") return true; // copyMessage: no upload/temp rows
+  // Recipient copies defer FIRST in rescue (>70%): owner delivery and
+  // monitoring keep going; copies resume after the daily reset.
+  if (job.kind === "fanout") return false;
   if (job.stage === "pending") return true;
   if ((job.sentIds || []).length || (job.partIdx || 0) > 0) return true; // finish started post
   const bytes = jobEstimatedBytes(job);
   if (!bytes) return true; // text/special/unknown prepare (prepare re-checks)
   if (level === 1) return bytes <= QUOTA_RESCUE_LARGE_BYTES;
   return bytes <= QUOTA_RESCUE_SMALL_BYTES;
+}
+// Fan-out is the lowest queue priority: owner posts, relay and
+// monitoring always run before recipient copies.
+export function jobRank(job) {
+  if (job.kind === "fanout") return 3;
+  if (job.stage === "prepare") return 0;
+  if (job.mode === "text"
+      || (job.kind === "group-relay" && !(job.files || []).length)) return 1;
+  return 2;
+}
+// Per-recipient fan-out state lives inside the ONE aggregate job.
+// Legacy jobs (recipientIdx/copyIdx) migrate in place: recipients
+// before the index are done, the current one resumes at copyIdx.
+export function normalizeFanoutRecipients(job) {
+  const total = (job.sourceIds || []).length;
+  const legacyIdx = job.recipientIdx || 0;
+  job.fanoutRecipients = (job.fanoutRecipients || []).map((r, i) => {
+    if (r.status) return r;
+    const done = i < legacyIdx
+      || (job.fanoutResults && job.fanoutResults[r.id] === "ok");
+    const failed = job.fanoutResults
+      && /^error/.test(String(job.fanoutResults[r.id] || ""));
+    return {
+      id: String(r.id), title: r.title || null,
+      next: done || failed ? total
+        : i === legacyIdx ? Math.min(job.copyIdx || 0, total) : 0,
+      attempts: i === legacyIdx ? (job.recipientAttempts || 0) : 0,
+      transientAttempts: 0, readyAt: 0, resultIds: [], missing: 0,
+      status: done ? "ok" : failed ? "error" : "pending",
+      ...(failed ? { error: String(job.fanoutResults[r.id]).slice(0, 160) } : {}),
+    };
+  });
+  return job.fanoutRecipients;
 }
 
 // ---------- CRC32 (for stored ZIP) ----------
@@ -642,8 +679,8 @@ export class MtProtoState {
     if (state && (state.level || 0) >= level) return level;
     const pct = Math.round(quota.count / QUOTA_DAILY_WRITES * 100);
     const deferred = level >= 2
-      ? "از حالا فقط متن و فایل‌های کوچک (تا ۵ مگ) فوری ارسال می‌شوند؛ بقیه در صف می‌مانند و حذف نمی‌شوند."
-      : "از حالا فایل‌های بزرگ‌تر از ۱۹ مگ با دکمه دانلود/در صف نگه داشته می‌شوند؛ متن و فایل‌های کوچک عادی ارسال می‌شوند و چیزی حذف نمی‌شود.";
+      ? "از حالا فقط متن و فایل‌های کوچک (تا ۵ مگ) فوری ارسال می‌شوند؛ کپی گیرنده‌ها و بقیه کارها در صف می‌مانند و حذف نمی‌شوند."
+      : "از حالا کپی پست‌ها برای گیرنده‌ها عقب می‌افتد و فایل‌های بزرگ‌تر از ۱۹ مگ با دکمه دانلود/در صف نگه داشته می‌شوند؛ ارسال اصلی به خودت، متن و فایل‌های کوچک عادی ادامه پیدا می‌کند و چیزی حذف نمی‌شود.";
     const text = `⚠️ <b>حالت نجات سهمیه فعال شد</b>\n\n`
       + `مصرف سهمیه دیتابیس امروز به حدود ${pct.toLocaleString("fa-IR")}٪ رسیده است `
       + `(${quota.count.toLocaleString("fa-IR")} از ${QUOTA_DAILY_WRITES.toLocaleString("fa-IR")} نوشتن).\n`
@@ -690,7 +727,7 @@ export class MtProtoState {
     await this.del("quota-rescue");
     // Resume anything rescue deferred (button-pending and queued).
     for (const job of await this.listJobs()) {
-      if (job.quotaDeferred || job.quotaPending) {
+      if (job.quotaDeferred || job.quotaPending || job.kind === "fanout") {
         job.quotaDeferred = false;
         if (job.stage === "pending" && job.quotaPending) {
           job.quotaPending = false;
@@ -1428,9 +1465,9 @@ export class MtProtoState {
           sourceIds: [...job.sentIds],
           fanoutRecipients: extras.map((r) => ({
             id: String(r.id), title: r.title || null,
+            next: 0, attempts: 0, transientAttempts: 0,
+            readyAt: 0, resultIds: [], missing: 0, status: "pending",
           })),
-          recipientIdx: 0, copyIdx: 0, recipientAttempts: 0,
-          fanoutResults: {},
           totalSize: 0, readyAt: Date.now(),
         });
         await this.alarmAt(Date.now() + 100).catch(() => {});
@@ -1447,66 +1484,139 @@ export class MtProtoState {
     await this.deleteJob(job);
     return true;
   }
-  // Copy owner-delivered messages to extra recipients, one copyMessage
-  // per step with durable progress. Transient Bale trouble requeues
-  // the whole fan-out job (processJobStep); a permanent error for one
-  // recipient warns the owner naming it and moves to the next.
+  // Copy owner-delivered messages to extra recipients from ONE
+  // aggregate job: copyMessages batches of FANOUT_BATCH ids (parts /
+  // album in one request), up to FANOUT_PARALLEL recipients at once,
+  // per-recipient order preserved. Progress persists once per wave
+  // (not per message), so a restart resumes at r.next without
+  // re-copying delivered batches. If Bale rejects copyMessages
+  // outright, fall back to per-item copyMessage for the rest of the
+  // job. Transient trouble (incl. 429 retry_after) defers only that
+  // recipient; a permanent error retries 3 rounds, then warns the
+  // owner naming the recipient and skips it. Owner-deleted source
+  // messages skip silently.
+  async fanoutCopyRecipient(job, r, deadline) {
+    const sourceIds = job.sourceIds || [];
+    while (r.next < sourceIds.length && Date.now() < deadline) {
+      const batch = sourceIds.slice(r.next, r.next + FANOUT_BATCH);
+      try {
+        if (!job.copyMessagesUnsupported && batch.length > 1) {
+          const result = await this.bale("copyMessages", {
+            chat_id: r.id,
+            from_chat_id: job.sourceChat,
+            message_ids: batch,
+          });
+          const ids = (Array.isArray(result) ? result : [result])
+            .map((m) => m && m.message_id)
+            .filter((v) => v !== undefined && v !== null);
+          if (!ids.length) {
+            const err = new Error("bale copyMessages: ok but no message_id");
+            err.baleMethod = "copyMessages"; err.baleStatus = 502;
+            throw err;
+          }
+          await this.recordDelivery(null, "copyMessages(fanout)", result);
+          r.resultIds = [...(r.resultIds || []), ...ids];
+          r.next += batch.length;
+        } else {
+          // Per-item path: single message, or copyMessages fallback.
+          for (const sourceId of batch) {
+            try {
+              const result = await this.bale("copyMessage", {
+                chat_id: r.id,
+                from_chat_id: job.sourceChat,
+                message_id: sourceId,
+              });
+              await this.recordDelivery(null, "copyMessage(fanout)", result);
+              if (result && result.message_id !== undefined) {
+                r.resultIds = [...(r.resultIds || []), result.message_id];
+              }
+            } catch (err) {
+              if (/message not found|message_id_invalid/i
+                  .test(String((err && err.message) || err))) {
+                console.log("fanout source message gone, skipping", sourceId);
+                r.missing = (r.missing || 0) + 1;
+              } else throw err;
+            }
+            r.next++;
+          }
+        }
+        r.attempts = 0; r.transientAttempts = 0; r.readyAt = 0;
+      } catch (err) {
+        const desc = String((err && err.message) || err);
+        if (batch.length > 1 && err.baleMethod === "copyMessages"
+            && classifyBaleError(err) === "permanent"
+            && !/chat not found|bot was blocked|user is deactivated|forbidden/i.test(desc)) {
+          // copyMessages itself refused (unsupported method / bad
+          // batch): nothing was copied, per-item path isolates any
+          // single bad source id from here on.
+          console.log("fanout copyMessages rejected, per-item fallback",
+            desc.slice(0, 120));
+          job.copyMessagesUnsupported = true;
+          continue;
+        }
+        if (classifyBaleError(err) === "transient") {
+          r.transientAttempts = (r.transientAttempts || 0) + 1;
+          r.readyAt = Date.now() + (err.baleRetryAfter
+            ? (Number(err.baleRetryAfter) + 1) * 1000
+            : baleBackoffMs(r.transientAttempts - 1));
+          return;
+        }
+        r.attempts = (r.attempts || 0) + 1;
+        r.error = desc.slice(0, 160);
+        if (r.attempts >= BALE_PERMANENT_MAX_ATTEMPTS) {
+          r.status = "error";
+          if (!r.warned) {
+            r.warned = true;
+            await this.warn(
+              `ارسال پست کانال «${job.title}» به گیرنده ${r.title || r.id} (${r.id}) ناموفق بود: ${desc.slice(0, 140)}`)
+              .catch(() => {});
+          }
+        } else {
+          r.readyAt = Date.now() + 30_000 * r.attempts;
+        }
+        return;
+      }
+    }
+    if (r.next >= sourceIds.length) r.status = "ok";
+  }
   async fanoutStep(job) {
+    const recipients = normalizeFanoutRecipients(job);
     const deadline = Date.now() + 8_000;
     for (;;) {
-      const recipient = (job.fanoutRecipients || [])[job.recipientIdx || 0];
-      if (!recipient) { await this.deleteJob(job); return true; }
-      const sourceId = (job.sourceIds || [])[job.copyIdx || 0];
-      if (sourceId === undefined) {
-        job.fanoutResults[recipient.id] = "ok";
-        job.recipientIdx = (job.recipientIdx || 0) + 1;
-        job.copyIdx = 0;
-        job.recipientAttempts = 0;
-        await this.saveJob(job, true);
-        continue;
-      }
-      try {
-        const result = await this.bale("copyMessage", {
-          chat_id: recipient.id,
-          from_chat_id: job.sourceChat,
-          message_id: sourceId,
-        });
-        await this.recordDelivery(null, "copyMessage(fanout)", result);
-        job.copyIdx = (job.copyIdx || 0) + 1;
-        job.recipientAttempts = 0;
-        await this.saveJob(job);
-      } catch (err) {
-        if (classifyBaleError(err) === "transient") throw err;
-        if (/message not found|message_id_invalid|chat not found/i
-            .test(String((err && err.message) || err))
-            && /message not found|message_id_invalid/i
-              .test(String((err && err.message) || err))) {
-          // Owner message was deleted before the copy: skip it
-          // silently instead of warning per recipient.
-          console.log("fanout source message gone, skipping", sourceId);
-          job.fanoutMissing = (job.fanoutMissing || 0) + 1;
-          job.copyIdx = (job.copyIdx || 0) + 1;
-          await this.saveJob(job);
-          continue;
-        }
-        job.recipientAttempts = (job.recipientAttempts || 0) + 1;
-        if (job.recipientAttempts >= BALE_PERMANENT_MAX_ATTEMPTS) {
-          job.fanoutResults[recipient.id] =
-            `error: ${String((err && err.message) || err).slice(0, 120)}`;
-          await this.warn(
-            `ارسال پست کانال «${job.title}» به گیرنده ${recipient.title || recipient.id} (${recipient.id}) ناموفق بود: ${String((err && err.message) || err).slice(0, 140)}`);
-          job.recipientIdx = (job.recipientIdx || 0) + 1;
-          job.copyIdx = 0;
-          job.recipientAttempts = 0;
-          await this.saveJob(job);
-          continue;
-        }
-        job.readyAt = Date.now() + 30_000 * job.recipientAttempts;
-        await this.saveJob(job);
-        return false;
-      }
-      if (Date.now() >= deadline) return false;
+      const now = Date.now();
+      const ready = recipients.filter((r) => r.status === "pending"
+        && (r.readyAt || 0) <= now);
+      if (!ready.length) break;
+      // One wave: up to FANOUT_PARALLEL recipients concurrently,
+      // each copying its own batches in order.
+      await Promise.all(ready.slice(0, FANOUT_PARALLEL)
+        .map((r) => this.fanoutCopyRecipient(job, r, deadline)));
+      // Single durable save per wave (idempotent resume point).
+      await this.saveJob(job, true);
+      if (Date.now() >= deadline) break;
     }
+    const pending = recipients.filter((r) => r.status === "pending");
+    if (pending.length) {
+      job.readyAt = Math.min(
+        ...pending.map((r) => Math.max(r.readyAt || 0, Date.now() + 100)));
+      await this.saveJob(job, true);
+      return false;
+    }
+    // Compact delivery record: every recipient's result in ONE row.
+    const channelId = String(job.channelId).replace(/^fanout:/, "");
+    const firstMsg = (job.messages && job.messages[0] && job.messages[0].id)
+      || job.id;
+    await this.put(`fanout-delivery:${channelId}:${firstMsg}`, {
+      at: Date.now(), title: job.title || null,
+      sourceIds: job.sourceIds || [],
+      recipients: Object.fromEntries(recipients.map((r) => [r.id, {
+        status: r.status, ids: r.resultIds || [],
+        ...(r.missing ? { missing: r.missing } : {}),
+        ...(r.error ? { error: r.error } : {}),
+      }])),
+    });
+    await this.deleteJob(job);
+    return true;
   }
   // channels.readHistory for delivered posts, batched over one
   // connection. Failures retry with backoff and never affect delivery.
@@ -5596,9 +5706,13 @@ export class MtProtoState {
           await this.deleteJob(j);
         }
       }
-      const blockedByEarlier = (j) => (j.stage === "upload" || j.stage === "stream" || j.stage === "relay-upload")
+      const blockedByEarlier = (j) => ((j.stage === "upload" || j.stage === "stream" || j.stage === "relay-upload")
         && jobs.some((o) => o.id < j.id && o.stage !== "pending"
-          && String(o.channelId) === String(j.channelId));
+          && String(o.channelId) === String(j.channelId)))
+        // Recipient copies keep post order: a fan-out job never
+        // overtakes an earlier unfinished fan-out job.
+        || (j.kind === "fanout"
+          && jobs.some((o) => o.id < j.id && o.kind === "fanout"));
       const readyJob = jobs
         .filter((j) => !this.processingJobs.has(j.id))
         .filter((j) => (j.readyAt || 0) <= now)
@@ -5607,9 +5721,7 @@ export class MtProtoState {
         .filter((j) => !blockedByEarlier(j))
         .filter((j) => quotaAllowsJob(j, this.quotaRescueLevelMem || 0))
         .sort((a, b) => {
-          const rank = (j) => j.stage === "prepare" ? 0
-            : j.mode === "text" || (j.kind === "group-relay" && !(j.files || []).length) ? 1 : 2;
-          return rank(a) - rank(b)
+          return jobRank(a) - jobRank(b)
             || (a.totalSize || 0) - (b.totalSize || 0)
             || a.id.localeCompare(b.id);
         })[0];
