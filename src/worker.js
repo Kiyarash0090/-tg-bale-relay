@@ -102,6 +102,41 @@ export function faNum(n) {
 export function zipPartLine(partIdx, partCount) {
   return `📦 بخش ${faNum(partIdx + 1)} از ${faNum(partCount)}`;
 }
+// Split direct-file parts share one persisted random prefix per file
+// (e.g. file_<random>.mp4.part001), never the original filename. A
+// job already mid-split under the old naming keeps its old prefix so
+// reassembly is not broken; only the part-number caption is added.
+export function splitPartPrefix(file, started) {
+  if (file.splitPrefix) return file.splitPrefix;
+  if (started) {
+    file.splitPrefix = file.fileName || "file";
+  } else {
+    const m = /\.([A-Za-z0-9]{1,10})$/.exec(file.fileName || "");
+    file.splitPrefix = randomZipBase() + (m ? `.${m[1].toLowerCase()}` : "");
+  }
+  return file.splitPrefix;
+}
+export function splitPartName(file, partIdx, partCount, fb = 0, started = false) {
+  const partTag = `part${String(partIdx + 1).padStart(3, "0")}`;
+  if (partCount <= 1) {
+    if (!fb) return file.fileName;
+    if (!file.splitPrefix) file.splitPrefix = randomZipBase();
+    const base = file.splitPrefix.replace(/\.[^.]+$/, "");
+    return fb >= 3 ? `${base}.txt` : `${base}.bin`;
+  }
+  const prefix = splitPartPrefix(file, started);
+  if (!fb) return `${prefix}.${partTag}`;
+  // Fallback packaging keeps a random base even for legacy in-flight
+  // jobs whose fb0 prefix is still the original filename.
+  if (!/^file_[0-9a-f]{16}(\.|$)/.test(prefix)) {
+    if (!file.splitFbBase) file.splitFbBase = randomZipBase();
+    return fb >= 3
+      ? `${file.splitFbBase}.${partTag}.txt`
+      : `${file.splitFbBase}.${partTag}.bin`;
+  }
+  const base = prefix.replace(/\.[^.]+$/, "");
+  return fb >= 3 ? `${base}.${partTag}.txt` : `${base}.${partTag}.bin`;
+}
 export function quotaRescueLevel(count, limit = QUOTA_DAILY_WRITES) {
   const pct = limit ? count / limit * 100 : 0;
   return pct >= 90 ? 2 : pct >= 70 ? 1 : 0;
@@ -4325,15 +4360,14 @@ export class MtProtoState {
         label: fb ? `${method}(fb${fb})` : method, extra: fb >= 2 ? {} : extra });
     }
     const fb = job.docFallback || 0;
-    const partTag = `part${String(job.partIdx + 1).padStart(3, "0")}`;
-    const neutralBase = `file_${file.msgId || (job.messages[0] && job.messages[0].id) || job.id}_${job.fileIdx || 0}`;
-    const name = fb === 0
-      ? (partCount > 1 ? `${file.fileName}.${partTag}` : file.fileName)
-      : fb === 1
-        ? (partCount > 1 ? `${neutralBase}.${partTag}.bin` : `${neutralBase}.bin`)
-        : fb === 2
-          ? (partCount > 1 ? `${neutralBase}.${partTag}.bin` : `${neutralBase}.bin`)
-          : (partCount > 1 ? `${neutralBase}.${partTag}.txt` : `${neutralBase}.txt`);
+    // Split parts: random persisted prefix + part-number caption on
+    // EVERY part (like zip). In-flight splits keep their old prefix.
+    const hadPrefix = !!file.splitPrefix;
+    const name = splitPartName(file, job.partIdx, partCount, fb,
+      job.partIdx > 0);
+    if (!hadPrefix && file.splitPrefix) {
+      await this.saveJob(job, true); // persist before first send
+    }
     const blobMime = fb >= 1
       ? (fb >= 3 ? "text/plain" : "application/octet-stream")
       : (file.mime || "application/octet-stream");
@@ -4347,13 +4381,17 @@ export class MtProtoState {
       }
       form.append(attempt.field,
         new Blob([data], { type: file.sticker ? (file.mime || "application/octet-stream") : blobMime }), name);
-      // Caption rides on the first file, except sticker jobs where
-      // attribution follows as a text message (sendSticker: no caption).
-      if (!job.hasSticker && (job.fileIdx || 0) === 0 && job.partIdx === 0) {
+      // Caption: split files carry it on EVERY part with the part
+      // number as priority line (survives truncation); unsplit files
+      // keep caption on first file only. Sticker jobs: attribution
+      // follows as text (sendSticker has no caption).
+      if (attempt.method !== "sendSticker"
+          && (partCount > 1
+            || (!job.hasSticker && (job.fileIdx || 0) === 0 && job.partIdx === 0))) {
         const notes = [];
-        if (partCount > 1) notes.push(`📦 فایل در ${partCount} بخش ارسال می‌شود.`);
-        if (fb >= 1) notes.push(`⚠️ بله فایل «${file.fileName}» را با نام اصلی رد کرد؛ با نام جایگزین ارسال شد.`);
-        form.append("caption", this.captionFor(job, notes.join("\n")));
+        if (fb >= 1 && job.partIdx === 0) notes.push(`⚠️ بله فایل «${file.fileName}» را با نام اصلی رد کرد؛ با نام جایگزین ارسال شد.`);
+        form.append("caption", this.captionFor(job, notes.join("\n"),
+          partCount > 1 ? zipPartLine(job.partIdx, partCount) : ""));
       }
       // 🗑 on the last part of the last file (sticker jobs carry it on
       // the follow-up title message instead).
