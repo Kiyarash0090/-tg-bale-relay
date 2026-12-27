@@ -474,6 +474,15 @@ export function fanoutAlbumGroups(files, cap = ALBUM_MEMORY_CAP) {
   if (group.length) groups.push(group);
   return groups;
 }
+// Album-eligible post: >1 photo/video items, each within Bale's
+// upload cap. Total may exceed the cap: owner upload slices it
+// into sendMediaGroup groups (fanoutAlbumGroups), never singles.
+export function isAlbumFiles(files) {
+  return Array.isArray(files) && files.length > 1
+    && files.every((f) => !f.sticker && !f.voice && !f.round
+      && (f.kind === "photo" || f.kind === "video" || f.isVideo)
+      && (f.size || 0) <= BALE_UPLOAD_SAFE_BYTES);
+}
 
 // ---------- CRC32 (for stored ZIP) ----------
 // Slicing-by-8: eight tables process 8 bytes per step instead of
@@ -4207,21 +4216,32 @@ export class MtProtoState {
       job.captionOverflow = caption;
       job.captionTextIdx = 0;
     }
+    // Album posts always go as a Bale album (sliced into
+    // sendMediaGroup groups under the 19MB cap when large), even
+    // if the channel zip toggle is on; only an item over the cap
+    // or forced encryption falls back to spanned ZIP.
+    job.isAlbum = isAlbumFiles(files) && !specials.length && !isApk
+      && !job.forceEncrypted;
+    if (job.isAlbum) job.mode = "direct";
     // Multipart files go as spanned ZIP (.z01.. data disks +
     // one small final .zip disk), whatever the channel zip toggle
     // says; single-part files keep their current format.
     const estParts = multipartPartCount(job,
       job.mode === "zip" ? this.zipSegments(job).total : null);
-    if (estParts > 1 && (job.mode === "zip" || job.mode === "direct")
+    if (!job.isAlbum && estParts > 1
+        && (job.mode === "zip" || job.mode === "direct")
         && !job.hasSticker) {
       job.spannedZip = true;
       job.mode = "zip";
     }
     // Multi-part files ask the owner first (channel/saved/group
     // monitored posts only; manual/direct links are user-initiated).
-    job.partCountEstimate = job.spannedZip
-      ? this.zipSegments(job, { spanned: true }).dataDisks
-      : estParts;
+    job.partCountEstimate = job.isAlbum
+      ? Math.max((fanoutAlbumGroups(files) || []).length,
+          Math.ceil(job.totalSize / PART))
+      : job.spannedZip
+        ? this.zipSegments(job, { spanned: true }).dataDisks
+        : estParts;
     job.multipartAsk = !job.manualLink && !job.directLink
       && job.partCountEstimate > 1;
     // Quota rescue >70%: large media becomes summary+button/deferred
@@ -5600,16 +5620,32 @@ export class MtProtoState {
       try {
         if (job.baleCache.length > 1) {
           const caption = this.captionFor(job);
-          const media = job.baleCache.map((h, i) => ({
-            type: h.field === "photo" ? "photo" : "video",
-            media: h.fileId,
-            ...(i === 0 ? { caption } : {}),
-          }));
           const albumStart = (job.sentIds || []).length;
-          const result = await this.bale("sendMediaGroup", {
-            chat_id: this.adminId(), media: JSON.stringify(media),
-          });
-          await this.recordDelivery(job, "sendMediaGroup(cache)", result);
+          const groups = fanoutAlbumGroups(job.files || [])
+            || job.baleCache.map((_, i) => [i]);
+          for (let g = job.cacheAlbumIdx || 0; g < groups.length; g++) {
+            if (groups[g].length === 1) {
+              const h = job.baleCache[groups[g][0]];
+              const payload = { chat_id: this.adminId(), [h.field]: h.fileId };
+              if (g === 0) payload.caption = caption;
+              const result = await this.bale(h.method, payload);
+              await this.recordDelivery(job, `${h.method}(cache-album)`, result);
+              job.cacheAlbumIdx = g + 1;
+              await this.saveJob(job, true);
+              continue;
+            }
+            const media = groups[g].map((i, j) => ({
+              type: job.baleCache[i].field === "photo" ? "photo" : "video",
+              media: job.baleCache[i].fileId,
+              ...(g === 0 && j === 0 ? { caption } : {}),
+            }));
+            const result = await this.bale("sendMediaGroup", {
+              chat_id: this.adminId(), media: JSON.stringify(media),
+            });
+            await this.recordDelivery(job, "sendMediaGroup(cache)", result);
+            job.cacheAlbumIdx = g + 1;
+            await this.saveJob(job, true);
+          }
           job.albumFanout = {
             start: albumStart, count: job.baleCache.length, caption,
             media: job.baleCache.map((h) => ({
@@ -5822,64 +5858,95 @@ export class MtProtoState {
     }
     // direct / sticker mode
     const files = job.files;
-    const album = !job.albumFallback && files.length > 1 &&
-      files.every((f) => !f.sticker && (f.kind === "photo" || f.kind === "video" || f.isVideo)) &&
-      files.every((f) => f.size <= PART) &&
-      files.reduce((a, f) => a + (f.size || 0), 0) <= BALE_UPLOAD_SAFE_BYTES;
-    if (album && !job.partIdx) {
+    // Album: slice into sendMediaGroup groups (<=10 items,
+    // <=19MB total each) so a large album never degrades to
+    // singles. Progress per group persists; caption on first
+    // item of first group only.
+    const albumGroups = !job.albumFallback && isAlbumFiles(files)
+      ? fanoutAlbumGroups(files) : null;
+    if (albumGroups && !job.partIdx) {
       const albumCaption = this.captionFor(job);
-      const albumStart = (job.sentIds || []).length;
-      const form = new FormData();
-      form.append("chat_id", this.adminId());
-      const media = [];
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        const data = job.stage === "stream"
-          ? await this.downloadRange(job, i, 0, f.size)
-          : this.readRange(job, i, 0, f.size);
-        form.append(`file${i}`, new Blob([data], { type: f.mime || "application/octet-stream" }), f.fileName);
-        media.push({
-          type: f.kind === "photo" ? "photo" : "video",
-          media: `attach://file${i}`,
-          ...(i === 0 ? { caption: albumCaption } : {}),
-        });
+      if (!job.albumFanout) {
+        job.albumFanout = {
+          start: (job.sentIds || []).length, count: files.length,
+          caption: albumCaption, media: null,
+          tgFiles: files.map((f) => ({
+            msgId: f.msgId, kind: f.kind, isVideo: !!f.isVideo,
+            mime: f.mime, fileName: f.fileName, size: f.size,
+            location: f.location, dcId: f.dcId,
+          })),
+        };
       }
-      form.append("media", JSON.stringify(media));
-      let result;
-      try {
-        result = await this.bale("sendMediaGroup", null, form);
-      } catch (err) {
-        if (classifyBaleError(err) === "transient") throw err;
-        // Album rejected (e.g. permission_denied): send files one by
-        // one through the direct path instead of parking the post.
-        console.error("bale album rejected, direct fallback",
-          String((err && err.message) || err).slice(0, 140));
-        job.albumFallback = true;
-        await this.saveJob(job);
-        return false;
-      }
-      await this.recordDelivery(job, "sendMediaGroup", result);
-      const albumMedia = albumMediaFromResult(result, files);
-      console.log("album owner result shape", albumResultShape(result),
-        "fileIds", albumMedia ? albumMedia.length : 0);
-      // Always record the album segment: even when Bale's result
-      // carries no usable file_ids, recipients re-download from
-      // Telegram and get a real sendMediaGroup, never singles.
-      job.albumFanout = {
-        start: albumStart, count: files.length,
-        caption: albumCaption, media: albumMedia,
-        tgFiles: files.map((f) => ({
-          msgId: f.msgId, kind: f.kind, isVideo: !!f.isVideo,
-          mime: f.mime, fileName: f.fileName, size: f.size,
-          location: f.location, dcId: f.dcId,
-        })),
-      };
-      if (Array.isArray(result)) {
-        for (let i = 0; i < Math.min(result.length, files.length); i++) {
-          await this.baleCacheStore(files[i],
-            files[i].kind === "photo" ? "sendPhoto" : "sendVideo",
-            files[i].kind === "photo" ? "photo" : "video", result[i]);
+      for (let g = job.albumGroupIdx || 0; g < albumGroups.length; g++) {
+        const group = albumGroups[g];
+        if (group.length === 1) {
+          // Pairing would exceed Bale's 19MB request cap and a
+          // 1-item media group is invalid: send this item as a
+          // normal photo/video, rest of album stays grouped.
+          const i = group[0]; const f = files[i];
+          const data = job.stage === "stream"
+            ? await this.downloadRange(job, i, 0, f.size)
+            : this.readRange(job, i, 0, f.size);
+          const form = new FormData();
+          form.append("chat_id", this.adminId());
+          const isPhoto = f.kind === "photo";
+          form.append(isPhoto ? "photo" : "video",
+            new Blob([data], { type: f.mime || "application/octet-stream" }),
+            f.fileName);
+          if (g === 0) form.append("caption", albumCaption);
+          if (!isPhoto) form.append("supports_streaming", "true");
+          const result = await this.bale(
+            isPhoto ? "sendPhoto" : "sendVideo", null, form);
+          await this.recordDelivery(job,
+            isPhoto ? "sendPhoto(album-single)" : "sendVideo(album-single)",
+            result);
+          job.albumGroupIdx = g + 1; job.attempts = 0;
+          await this.saveJob(job, true);
+          continue;
         }
+        const form = new FormData();
+        form.append("chat_id", this.adminId());
+        const media = [];
+        for (let j = 0; j < group.length; j++) {
+          const i = group[j]; const f = files[i];
+          const data = job.stage === "stream"
+            ? await this.downloadRange(job, i, 0, f.size)
+            : this.readRange(job, i, 0, f.size);
+          form.append(`file${j}`, new Blob([data],
+            { type: f.mime || "application/octet-stream" }), f.fileName);
+          media.push({
+            type: f.kind === "photo" ? "photo" : "video",
+            media: `attach://file${j}`,
+            ...(g === 0 && j === 0 ? { caption: albumCaption } : {}),
+          });
+        }
+        form.append("media", JSON.stringify(media));
+        let result;
+        try {
+          result = await this.bale("sendMediaGroup", null, form);
+        } catch (err) {
+          if (classifyBaleError(err) === "transient") throw err;
+          console.error("bale album rejected, direct fallback",
+            String((err && err.message) || err).slice(0, 140));
+          job.albumFallback = true;
+          job.fileIdx = group[0]; job.partIdx = 0;
+          await this.saveJob(job, true);
+          return false;
+        }
+        await this.recordDelivery(job, "sendMediaGroup", result);
+        console.log("album owner result shape", albumResultShape(result),
+          "group", g + 1, "of", albumGroups.length);
+        if (Array.isArray(result)) {
+          for (let j = 0; j < Math.min(result.length, group.length); j++) {
+            const f = files[group[j]];
+            await this.baleCacheStore(f,
+              f.kind === "photo" ? "sendPhoto" : "sendVideo",
+              f.kind === "photo" ? "photo" : "video", result[j]);
+          }
+        }
+        job.albumGroupIdx = g + 1;
+        job.attempts = 0;
+        await this.saveJob(job, true);
       }
       job.needsDeleteFollowup = true;
       return this.finishUpload(job);
