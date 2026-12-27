@@ -61,6 +61,13 @@ const ROW = 64 * 1024; // legacy DO SQLite blob row size (in-flight jobs)
 const ROW_NEW = 4 * 1024 * 1024; // new jobs: 4MB rows, buffered (quarter chunk writes)
 const DOWNLOAD_FLUSH_BYTES = 8 * 1024 * 1024; // persist progress every 8MB
 const QUOTA_DAILY_WRITES = 100_000; // DO free-tier rows written / account / day
+const QUOTA_PERSIST_EVERY_WRITES = 100; // batched counter flush threshold
+const QUOTA_PERSIST_INTERVAL_MS = 5 * 60_000; // ...or at least this often
+// One-time floor: on 2026-12-27 the pre-fix counter displayed 1709
+// writes before a restart dropped it to the stored ~1368. Never show
+// less than that already-seen value again today; inert after today.
+const QUOTA_FLOOR_DAY = "2026-12-27";
+const QUOTA_FLOOR_COUNT = 1709;
 const PART = 15 * 1024 * 1024; // Bale upload part size
 const PAGE = 8;
 const MONITOR_FAST_MS = 10_000; // near-realtime: monitoring on + >=1 locked
@@ -80,6 +87,20 @@ export function concatBytes(parts) {
   let off = 0;
   for (const part of parts) { out.set(part, off); off += part.length; }
   return out;
+}
+// Zip uploads get a neutral random filename (never the original
+// title/filename); generated once per job and persisted on it so all
+// parts share one base name. Inner filenames stay unchanged.
+export function randomZipBase() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return "file_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+export function faNum(n) {
+  return String(n).replace(/[0-9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+}
+export function zipPartLine(partIdx, partCount) {
+  return `📦 بخش ${faNum(partIdx + 1)} از ${faNum(partCount)}`;
 }
 export function quotaRescueLevel(count, limit = QUOTA_DAILY_WRITES) {
   const pct = limit ? count / limit * 100 : 0;
@@ -238,9 +259,15 @@ export class MtProtoState {
   }
 
   // ---------- rows-written quota accounting ----------
-  // Every put/delete/setAlarm/SQL write bumps an in-memory counter;
-  // the counter itself persists batched (every 500 writes / 5 min in
-  // tick) so accounting costs ~0.2% instead of a write per write.
+  // Every put/delete/setAlarm/SQL write bumps an in-memory counter.
+  // The counter persists batched (every 100 writes / 5 min in tick,
+  // and always before a status read when dirty) so accounting stays
+  // cheap. Invariant: a count shown to the user is already stored,
+  // and stored counts only move up within a UTC day, so a DO restart
+  // can never make the displayed quota go backwards. (Previously the
+  // counter flushed only every 500 writes / 30 min and status read
+  // the unflushed in-memory value; a restart lost that delta and the
+  // percentage visibly dropped, e.g. 1.7% -> 1.5%.)
   bumpWrites(n = 1) {
     const day = new Date().toISOString().slice(0, 10);
     if (!this.quotaMem || this.quotaMem.day !== day) {
@@ -249,44 +276,96 @@ export class MtProtoState {
     }
     this.quotaMem.count += n;
   }
-  async loadQuotaCounter() {
-    const day = new Date().toISOString().slice(0, 10);
-    if (this.quotaMem && this.quotaMem.day === day && this.quotaMem.loaded) {
-      return this.quotaMem;
-    }
-    const stored = await this.get("quota-writes", null);
-    const mem = this.quotaMem && this.quotaMem.day === day
-      ? this.quotaMem : { day, count: 0, warned70: false, warned90: false,
-          persisted: 0, persistAt: 0, loaded: false };
-    if (stored && stored.day === day) {
-      mem.count = Math.max(mem.count, stored.count || 0);
-      mem.warned70 = mem.warned70 || !!stored.warned70;
-      mem.warned90 = mem.warned90 || !!stored.warned90;
-      mem.persisted = stored.count || 0;
-    }
-    mem.loaded = true;
-    this.quotaMem = mem;
-    return mem;
+  // Serialize load/persist/status so concurrent callers cannot merge
+  // or overwrite each other's snapshots. bumpWrites stays synchronous
+  // and may run during a flush; those writes simply stay dirty for
+  // the next flush and are never part of a displayed snapshot.
+  quotaLocked(fn) {
+    const run = () => fn();
+    const next = (this.quotaChain || Promise.resolve()).then(run, run);
+    this.quotaChain = next.catch(() => {});
+    return next;
   }
-  async persistQuotaCounter(force = false) {
-    const q = await this.loadQuotaCounter();
-    if (!force && q.count - q.persisted < 500
-        && Date.now() - q.persistAt < 1_800_000) return q;
-    q.persistAt = Date.now();
-    q.persisted = q.count;
+  async loadQuotaCounterLocked() {
+    for (;;) {
+      const day = new Date().toISOString().slice(0, 10);
+      if (this.quotaMem && this.quotaMem.day === day && this.quotaMem.loaded) {
+        return this.quotaMem;
+      }
+      const stored = await this.get("quota-writes", null);
+      // A bump after UTC midnight replaces quotaMem with the new day;
+      // never clobber it with the old day's merge.
+      if (this.quotaMem && this.quotaMem.day !== day) continue;
+      const mem = this.quotaMem && this.quotaMem.day === day
+        ? this.quotaMem : { day, count: 0, warned70: false, warned90: false,
+            persisted: 0, persistAt: 0, loaded: false };
+      // Before the first load, mem.count is only the delta written
+      // since this DO instance started; add it on top of the stored
+      // total instead of max()-ing it away.
+      const base = Math.max(
+        stored && stored.day === day ? (stored.count || 0) : 0,
+        day === QUOTA_FLOOR_DAY ? QUOTA_FLOOR_COUNT : 0);
+      mem.count = base + mem.count;
+      mem.persisted = base;
+      if (stored && stored.day === day) {
+        mem.warned70 = mem.warned70 || !!stored.warned70;
+        mem.warned90 = mem.warned90 || !!stored.warned90;
+      }
+      mem.loaded = true;
+      this.quotaMem = mem;
+      return mem;
+    }
+  }
+  async loadQuotaCounter() {
+    return this.quotaLocked(() => this.loadQuotaCounterLocked());
+  }
+  async persistQuotaCounterLocked(force = false) {
+    const q = await this.loadQuotaCounterLocked();
+    const dirty = q.count - q.persisted;
+    if (dirty <= 0) return q;
+    if (!force && dirty < QUOTA_PERSIST_EVERY_WRITES
+        && Date.now() - q.persistAt < QUOTA_PERSIST_INTERVAL_MS) return q;
+    // Re-read before writing: if storage already holds a higher
+    // count (stale in-memory state), adopt it and never regress it.
+    const stored = await this.get("quota-writes", null);
+    if (stored && stored.day === q.day) {
+      q.count = Math.max(q.count, stored.count || 0);
+      q.persisted = Math.max(q.persisted, stored.count || 0);
+      q.warned70 = q.warned70 || !!stored.warned70;
+      q.warned90 = q.warned90 || !!stored.warned90;
+      if (q.count <= q.persisted) {
+        q.count = q.persisted;
+        q.persistAt = Date.now();
+        return q;
+      }
+    }
+    // The snapshot includes this put itself (+1), so the stored
+    // value is exact and a status read can safely display it.
+    const snapshot = q.count + 1;
     await this.ctx.storage.put("quota-writes", {
-      day: q.day, count: q.count, warned70: q.warned70, warned90: q.warned90,
+      day: q.day, count: snapshot,
+      warned70: q.warned70, warned90: q.warned90,
     });
-    this.bumpWrites(1);
-    await this.checkQuotaRescue(q).catch((err) =>
-      console.error("quota rescue check failed", String((err && err.message) || err)));
+    q.persisted = snapshot;
+    q.count = Math.max(q.count, snapshot);
+    q.persistAt = Date.now();
+    if (q.day === new Date().toISOString().slice(0, 10)) {
+      await this.checkQuotaRescue(q).catch((err) =>
+        console.error("quota rescue check failed", String((err && err.message) || err)));
+    }
     return q;
   }
+  async persistQuotaCounter(force = false) {
+    return this.quotaLocked(() => this.persistQuotaCounterLocked(force));
+  }
   async quotaStatus() {
-    const q = await this.loadQuotaCounter();
+    // Flush first when dirty and display the persisted snapshot, not
+    // the live in-memory count: whatever is shown survives a restart.
+    const q = await this.persistQuotaCounter(true);
+    const shown = Math.max(q.persisted, 0);
     return {
-      day: q.day, writesToday: q.count, dailyLimit: QUOTA_DAILY_WRITES,
-      percent: Math.round(q.count / QUOTA_DAILY_WRITES * 1000) / 10,
+      day: q.day, writesToday: shown, dailyLimit: QUOTA_DAILY_WRITES,
+      percent: Math.round(shown / QUOTA_DAILY_WRITES * 1000) / 10,
       resetsAt: "00:00 UTC",
     };
   }
@@ -3923,7 +4002,7 @@ export class MtProtoState {
     return { parts, total, partCount: Math.ceil(total / partSize) };
   }
 
-  captionFor(job, extra = "") {
+  captionFor(job, extra = "", priorityLine = "") {
     const head = this.headerFor(job);
     const prefix = (job.template && job.template.captionPrefix) || "";
     const roundNote = (job.files || []).some((f) => f.round)
@@ -3931,16 +4010,17 @@ export class MtProtoState {
     const body = [prefix,
       job.captionShort !== undefined ? job.captionShort : job.caption,
       replyLinkLine(this.replyLinkFor(job)),
-      roundNote, extra]
+      roundNote, priorityLine, extra]
       .filter(Boolean).join("\n");
     const full = body ? `${head}\n\n${body}` : head;
     if (full.length <= 1024) return full;
-    // Preserve expanded link lines; truncate the rest around them.
+    // Preserve expanded link lines and the priority line (zip part
+    // number); truncate the rest around them.
     const lines = full.split("\n");
-    const linkLines = lines.filter((l) =>
-      l.startsWith("🔗 ") || l.startsWith("↩️ "));
-    const other = lines.filter((l) =>
-      !l.startsWith("🔗 ") && !l.startsWith("↩️ ")).join("\n");
+    const keep = (l) => l.startsWith("🔗 ") || l.startsWith("↩️ ")
+      || (priorityLine && l === priorityLine);
+    const linkLines = lines.filter(keep);
+    const other = lines.filter((l) => !keep(l)).join("\n");
     const linksText = linkLines.join("\n");
     const room = 1024 - linksText.length - 2;
     if (room > 40) return `${trunc(other, room)}\n${linksText}`;
@@ -4059,34 +4139,34 @@ export class MtProtoState {
         : this.zipPartBytes(job, job.partIdx);
       const partTag = `part${String(job.partIdx + 1).padStart(3, "0")}`;
       // Fallback ladder after Bale permission_denied (see
-      // isBalePermissionDenied): 1 neutral ASCII .zip name +
-      // octet-stream, 2 blocked inner extension renamed, 3 outer
-      // .txt name, 4 smaller 5MB parts, 5 deflate-compressed zip
-      // (Bale content-scans stored entries), 6 compressed + .txt
-      // outer name, 7 direct renamed parts. Levels 1-3 keep the
-      // same bytes, so parts already sent stay valid.
-      let name, mime = "application/zip";
-      if (fb === 0) {
-        const base = `${job.title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60) || "post"}_${(job.messages[0] && job.messages[0].id) || job.id}.zip`;
-        name = partCount > 1 ? `${base}.${partTag}` : base;
-      } else if (fb <= 2 || fb === 5 || fb >= 8) {
-        name = partCount > 1
-          ? `post_${(job.messages[0] && job.messages[0].id) || job.id}.${partTag}.zip`
-          : `post_${(job.messages[0] && job.messages[0].id) || job.id}.zip`;
-        mime = "application/octet-stream";
-      } else {
-        name = partCount > 1
-          ? `post_${(job.messages[0] && job.messages[0].id) || job.id}.${partTag}.txt`
-          : `post_${(job.messages[0] && job.messages[0].id) || job.id}.txt`;
-        mime = "text/plain";
+      // isBalePermissionDenied): 1 octet-stream, 2 blocked inner
+      // extension renamed, 3 outer .txt name, 4 smaller 5MB parts,
+      // 5 deflate-compressed zip (Bale content-scans stored
+      // entries), 6 compressed + .txt outer name, 7 direct renamed
+      // parts, 8 password zip. Levels 1-3 keep the same bytes, so
+      // parts already sent stay valid. The outer filename is always
+      // a neutral random string, never the original name/title;
+      // only the extension changes on the .txt fallback levels.
+      if (!job.zipBase) {
+        job.zipBase = randomZipBase();
+        await this.saveJob(job, true); // persist before first send
       }
+      const txtOuter = fb === 3 || fb === 4 || fb === 6;
+      const ext = txtOuter ? "txt" : "zip";
+      const mime = fb === 0 ? "application/zip"
+        : txtOuter ? "text/plain" : "application/octet-stream";
+      const name = partCount > 1
+        ? `${job.zipBase}.${partTag}.${ext}`
+        : `${job.zipBase}.${ext}`;
       const form = new FormData();
       form.append("chat_id", this.adminId());
       form.append("document", new Blob(parts, { type: mime }), name);
-      if (job.partIdx === 0) {
+      {
+        // Every part carries a caption with its part number (also
+        // single-part zips: بخش ۱ از ۱), keeping channel/caption/
+        // link info; the part line survives caption truncation.
         const notes = [];
-        if (partCount > 1) notes.push(`📦 فایل زیپ در ${partCount} بخش ارسال می‌شود.`);
-        if (fb >= 2) {
+        if (job.partIdx === 0 && fb >= 2) {
           const renamed = (job.files || [])
             .filter((f) => neutralInnerName(f.fileName || "") !== (f.fileName || ""))
             .map((f) => `${f.fileName} ← ${neutralInnerName(f.fileName)}`);
@@ -4094,13 +4174,14 @@ export class MtProtoState {
             notes.push(`⚠️ بله فایل اصلی را رد کرد؛ نام داخل زیپ تغییر کرد (${renamed.join("، ")}). بعد از استخراج، پسوند را به حالت اول برگردان.`);
           }
         }
-        if (fb >= 8) {
+        if (job.partIdx === 0 && fb >= 8) {
           notes.push("🔐 زیپ رمزدار است؛ رمز: 1234");
         }
-        if (fb === 3 || fb === 4 || fb === 6) {
+        if (job.partIdx === 0 && txtOuter) {
           notes.push("⚠️ پسوند بخش‌ها .txt است؛ بعد از دانلود همه بخش‌ها، آن‌ها را به هم بچسبان و پسوند فایل نهایی را .zip کن.");
         }
-        form.append("caption", this.captionFor(job, notes.join("\n")));
+        form.append("caption", this.captionFor(job, notes.join("\n"),
+          zipPartLine(job.partIdx, partCount)));
       }
       if (job.partIdx >= partCount - 1 && this.deleteButton(job)) {
         form.append("reply_markup", JSON.stringify(this.deleteButton(job)));
