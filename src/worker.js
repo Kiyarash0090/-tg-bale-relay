@@ -68,6 +68,85 @@ const QUOTA_PERSIST_INTERVAL_MS = 5 * 60_000; // ...or at least this often
 // less than that already-seen value again today; inert after today.
 const QUOTA_FLOOR_DAY = "2026-12-27";
 const QUOTA_FLOOR_COUNT = 1709;
+// Free-plan daily limits shown in /status + Bale status menu. All
+// counters are internal and piggyback on the existing quota-record
+// flush: showing limits adds no DO writes of its own. Exact
+// account-wide numbers come from Cloudflare GraphQL Analytics, but
+// ONLY when the admin presses the Bale status button (one outbound
+// subrequest, 5-min in-memory cache, scoped Analytics-Read token).
+const LIMIT_DEFS = {
+  workerRequests: 100_000, doRequests: 100_000, doDurationGbS: 13_000,
+  rowsWritten: QUOTA_DAILY_WRITES, rowsRead: 5_000_000,
+  storedBytes: 5 * 1024 * 1024 * 1024, observabilityEvents: 200_000,
+};
+const LIMIT_RESET = "00:00 UTC (03:30 Asia/Tehran)";
+export function emptyMetrics() {
+  return { workerRequests: 0, doRequests: 0, doAlarms: 0, rowsRead: 0,
+    logEvents: 0, durationMs: 0 };
+}
+export function mergeMetrics(base, delta) {
+  const out = emptyMetrics();
+  for (const k of Object.keys(out)) {
+    out[k] = Math.max(0, (base && base[k]) || 0) + Math.max(0, (delta && delta[k]) || 0);
+  }
+  return out;
+}
+export function maxMetrics(a, b) {
+  const out = emptyMetrics();
+  for (const k of Object.keys(out)) out[k] = Math.max((a && a[k]) || 0, (b && b[k]) || 0);
+  return out;
+}
+const pctOf = (used, limit) => limit ? Math.round(used / limit * 1000) / 10 : 0;
+export function buildLimits({ writes = 0, metrics = {}, storedBytes = null,
+    exact = null } = {}) {
+  const m = { ...emptyMetrics(), ...metrics };
+  const entry = (key, used, kind, note, extra = {}) => ({
+    used: Math.round(used), limit: LIMIT_DEFS[key],
+    percent: pctOf(used, LIMIT_DEFS[key]),
+    resetsAt: LIMIT_RESET, kind, note, ...extra,
+  });
+  const ex = exact || {};
+  const pick = (key, internalUsed, internalKind, note) =>
+    typeof ex[key] === "number"
+      ? entry(key, ex[key], "cloudflare-exact",
+          "Cloudflare GraphQL Analytics, account-wide, fetched on Bale status press; may lag a few minutes")
+      : entry(key, internalUsed, internalKind, note);
+  return {
+    source: exact ? "cloudflare-exact+internal" : "internal",
+    fetchedAt: exact ? exact.fetchedAt : null,
+    workerRequests: pick("workerRequests", m.workerRequests, "estimate",
+      "this Worker only, routed requests counted in DO; Cloudflare counts account-wide incl. other Workers"),
+    doRequests: pick("doRequests", m.doRequests, "estimate",
+      "this DO fetch+alarm invocations; Cloudflare counts account-wide",
+      { alarms: m.doAlarms }),
+    doDurationGbS: pick("doDurationGbS", m.durationMs / 1000 * 0.125, "estimate",
+      "DO wall time x 0.125GB; Cloudflare exact only via Analytics/dashboard"),
+    rowsWritten: pick("rowsWritten", writes, "exact-internal",
+      "internal exact count for this DO; Cloudflare counts account-wide"),
+    rowsRead: pick("rowsRead", m.rowsRead, "estimate",
+      "SQL rows returned + KV get/list counted in DO; index scans may read more"),
+    storedBytes: typeof ex.storedBytes === "number"
+      ? entry("storedBytes", ex.storedBytes, "cloudflare-exact",
+          "Cloudflare GraphQL Analytics account-wide total, not daily",
+          { resetsAt: null })
+      : entry("storedBytes", storedBytes || 0, "estimate",
+          "this DO contents estimate (chunks+seen+KV JSON); total, not daily",
+          { resetsAt: null }),
+    observabilityEvents: pick("observabilityEvents",
+      m.logEvents + m.doRequests + m.workerRequests, "estimate",
+      "console log lines + invocations; no GraphQL dataset, Cloudflare exact only in dashboard"),
+    cpu: { kind: "note", limit: null, used: null, percent: null,
+      resetsAt: null,
+      note: "no daily CPU quota on free plan; per-invocation CPU limit applies (Error 1101 when exceeded)" },
+  };
+}
+// Count console lines for the observability estimate. Wrapping once
+// at module load; the DO drains the delta into its metrics on flush.
+let pendingLogEvents = 0;
+for (const level of ["log", "error", "warn"]) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) => { pendingLogEvents++; orig(...args); };
+}
 const PART = 15 * 1024 * 1024; // Bale upload part size
 const PAGE = 8;
 const MONITOR_FAST_MS = 10_000; // near-realtime: monitoring on + >=1 locked
@@ -303,8 +382,14 @@ export class MtProtoState {
 
   // ---------- storage helpers ----------
   async get(key, fallback) {
+    this.bumpMetric("rowsRead", 1);
     const v = await this.ctx.storage.get(key);
     return v === undefined ? fallback : v;
+  }
+  async listKv(opts) {
+    const map = await this.ctx.storage.list(opts);
+    this.bumpMetric("rowsRead", Math.max(1, map.size));
+    return map;
   }
 
   // ---------- rows-written quota accounting ----------
@@ -321,9 +406,20 @@ export class MtProtoState {
     const day = new Date().toISOString().slice(0, 10);
     if (!this.quotaMem || this.quotaMem.day !== day) {
       this.quotaMem = { day, count: 0, warned70: false, warned90: false,
-        persisted: 0, persistAt: 0, loaded: false };
+        persisted: 0, persistAt: 0, loaded: false,
+        metrics: emptyMetrics(), metricsPersisted: emptyMetrics() };
     }
     this.quotaMem.count += n;
+  }
+  bumpMetric(key, n = 1) {
+    this.bumpWrites(0); // ensure today's quotaMem exists
+    if (key in this.quotaMem.metrics) this.quotaMem.metrics[key] += n;
+  }
+  drainLogEvents() {
+    if (pendingLogEvents) {
+      this.bumpMetric("logEvents", pendingLogEvents);
+      pendingLogEvents = 0;
+    }
   }
   // Serialize load/persist/status so concurrent callers cannot merge
   // or overwrite each other's snapshots. bumpWrites stays synchronous
@@ -347,7 +443,8 @@ export class MtProtoState {
       if (this.quotaMem && this.quotaMem.day !== day) continue;
       const mem = this.quotaMem && this.quotaMem.day === day
         ? this.quotaMem : { day, count: 0, warned70: false, warned90: false,
-            persisted: 0, persistAt: 0, loaded: false };
+            persisted: 0, persistAt: 0, loaded: false,
+            metrics: emptyMetrics(), metricsPersisted: emptyMetrics() };
       // Before the first load, mem.count is only the delta written
       // since this DO instance started; add it on top of the stored
       // total instead of max()-ing it away.
@@ -356,6 +453,10 @@ export class MtProtoState {
         day === QUOTA_FLOOR_DAY ? QUOTA_FLOOR_COUNT : 0);
       mem.count = base + mem.count;
       mem.persisted = base;
+      const storedMetrics = stored && stored.day === day
+        ? stored.metrics : null;
+      mem.metrics = mergeMetrics(storedMetrics, mem.metrics);
+      mem.metricsPersisted = mergeMetrics(storedMetrics, null);
       if (stored && stored.day === day) {
         mem.warned70 = mem.warned70 || !!stored.warned70;
         mem.warned90 = mem.warned90 || !!stored.warned90;
@@ -369,9 +470,12 @@ export class MtProtoState {
     return this.quotaLocked(() => this.loadQuotaCounterLocked());
   }
   async persistQuotaCounterLocked(force = false) {
+    this.drainLogEvents();
     const q = await this.loadQuotaCounterLocked();
     const dirty = q.count - q.persisted;
-    if (dirty <= 0) return q;
+    const metricsDirty = Object.keys(q.metrics).some(
+      (k) => q.metrics[k] > (q.metricsPersisted[k] || 0));
+    if (dirty <= 0 && !(force && metricsDirty)) return q;
     if (!force && dirty < QUOTA_PERSIST_EVERY_WRITES
         && Date.now() - q.persistAt < QUOTA_PERSIST_INTERVAL_MS) return q;
     // Re-read before writing: if storage already holds a higher
@@ -382,7 +486,16 @@ export class MtProtoState {
       q.persisted = Math.max(q.persisted, stored.count || 0);
       q.warned70 = q.warned70 || !!stored.warned70;
       q.warned90 = q.warned90 || !!stored.warned90;
-      if (q.count <= q.persisted) {
+      q.metrics = maxMetrics(q.metrics, stored.metrics);
+      q.metricsPersisted = maxMetrics(q.metricsPersisted, stored.metrics);
+      if (q.count <= q.persisted && !force) {
+        q.count = q.persisted;
+        q.persistAt = Date.now();
+        return q;
+      }
+      if (q.count <= q.persisted && force
+          && !Object.keys(q.metrics).some(
+            (k) => q.metrics[k] > (q.metricsPersisted[k] || 0))) {
         q.count = q.persisted;
         q.persistAt = Date.now();
         return q;
@@ -394,8 +507,10 @@ export class MtProtoState {
     await this.ctx.storage.put("quota-writes", {
       day: q.day, count: snapshot,
       warned70: q.warned70, warned90: q.warned90,
+      metrics: { ...q.metrics },
     });
     q.persisted = snapshot;
+    q.metricsPersisted = { ...q.metrics };
     q.count = Math.max(q.count, snapshot);
     q.persistAt = Date.now();
     if (q.day === new Date().toISOString().slice(0, 10)) {
@@ -416,7 +531,95 @@ export class MtProtoState {
       day: q.day, writesToday: shown, dailyLimit: QUOTA_DAILY_WRITES,
       percent: Math.round(shown / QUOTA_DAILY_WRITES * 1000) / 10,
       resetsAt: "00:00 UTC",
+      metrics: { ...q.metrics },
     };
+  }
+  async storedBytesCached() {
+    if (this.storedBytesAt && Date.now() - this.storedBytesAt < 300_000) {
+      return this.storedBytesMem;
+    }
+    // DO SQLite exposes neither dbstat nor pragma_page_count, so
+    // estimate from contents: chunk blobs + seen rows + KV JSON.
+    // Cached 5 min, status-only; exact total comes from Cloudflare
+    // Analytics on Bale status press when its storage dataset has data.
+    try {
+      let bytes = 0;
+      for (const r of this.sqlExec(
+        "SELECT COALESCE(SUM(LENGTH(data)),0) AS b, COUNT(*) AS n FROM chunks")) {
+        bytes += r.b + r.n * 64;
+      }
+      for (const r of this.sqlExec("SELECT COUNT(*) AS n FROM seen")) {
+        bytes += r.n * 64;
+      }
+      const kv = await this.listKv({});
+      for (const [k, v] of kv) {
+        bytes += k.length + JSON.stringify(v).length + 64;
+      }
+      if (bytes) this.storedBytesMem = bytes;
+    } catch { this.storedBytesMem = this.storedBytesMem || 0; }
+    this.storedBytesAt = Date.now();
+    return this.storedBytesMem;
+  }
+  async limitsStatus(exact = null) {
+    const q = await this.quotaStatus();
+    return buildLimits({ writes: q.writesToday, metrics: q.metrics,
+      storedBytes: await this.storedBytesCached(), exact });
+  }
+  // Exact account-wide numbers from Cloudflare GraphQL Analytics.
+  // Called ONLY from the Bale status button/command; one outbound
+  // subrequest, 5-min in-memory cache (no DO write), scoped
+  // Analytics-Read token secret. Any failure -> null (internal
+  // estimates are shown instead, labeled as such).
+  async cfExactLimits() {
+    if (this.cfExactMem && Date.now() - this.cfExactMem.at < 300_000) {
+      return this.cfExactMem.data;
+    }
+    const token = this.env.CF_ANALYTICS_TOKEN;
+    const acct = this.env.CF_ACCOUNT_ID;
+    if (!token || !acct) return null;
+    const now = new Date();
+    const start = new Date(Date.UTC(now.getUTCFullYear(),
+      now.getUTCMonth(), now.getUTCDate()));
+    const query = `query($acct:String!,$start:Time!,$end:Time!){
+      viewer{accounts(filter:{accountTag:$acct}){
+        workersInvocationsAdaptive(limit:100,filter:{datetime_geq:$start,datetime_lt:$end}){sum{requests}}
+        durableObjectsInvocationsAdaptiveGroups(limit:100,filter:{datetime_geq:$start,datetime_lt:$end}){sum{requests}}
+        durableObjectsPeriodicGroups(limit:100,filter:{datetime_geq:$start,datetime_lt:$end}){sum{rowsRead rowsWritten duration}}
+        durableObjectsStorageGroups(limit:100,filter:{datetime_geq:$start,datetime_lt:$end}){max{storedBytes}}
+      }}}`;
+    try {
+      const res = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`,
+          "content-type": "application/json" },
+        body: JSON.stringify({ query, variables: {
+          acct, start: start.toISOString(), end: now.toISOString() } }),
+      });
+      const body = await res.json().catch(() => null);
+      const a = body && body.data && body.data.viewer
+        && body.data.viewer.accounts && body.data.viewer.accounts[0];
+      if (!a) throw new Error("graphql empty");
+      const sum = (rows, field) => (rows || []).reduce(
+        (t, r) => t + ((r.sum && r.sum[field]) || 0), 0);
+      const stored = (a.durableObjectsStorageGroups || []).reduce(
+        (t, r) => Math.max(t, (r.max && r.max.storedBytes) || 0), 0);
+      const data = {
+        fetchedAt: now.toISOString(),
+        workerRequests: sum(a.workersInvocationsAdaptive, "requests"),
+        doRequests: sum(a.durableObjectsInvocationsAdaptiveGroups, "requests"),
+        rowsRead: sum(a.durableObjectsPeriodicGroups, "rowsRead"),
+        rowsWritten: sum(a.durableObjectsPeriodicGroups, "rowsWritten"),
+        doDurationGbS: sum(a.durableObjectsPeriodicGroups, "duration"),
+        ...(stored ? { storedBytes: stored } : {}),
+      };
+      this.cfExactMem = { at: Date.now(), data };
+      return data;
+    } catch (err) {
+      console.error("cf analytics fetch failed",
+        String((err && err.message) || err).slice(0, 120));
+      this.cfExactMem = { at: Date.now(), data: null };
+      return null;
+    }
   }
   quotaLevel() {
     return this.quotaMem ? quotaRescueLevel(this.quotaMem.count) : 0;
@@ -525,6 +728,19 @@ export class MtProtoState {
     const cur = this.sql.exec(query, ...args);
     if (/^\s*(INSERT|UPDATE|DELETE|REPLACE)/i.test(query)) {
       this.bumpWrites(cur.rowsWritten || 0);
+      return cur;
+    }
+    if (/^\s*(SELECT|PRAGMA)/i.test(query)) {
+      const self = this;
+      let yielded = 0;
+      return (function* () {
+        try {
+          for (const row of cur) { yielded++; yield row; }
+        } finally {
+          self.bumpMetric("rowsRead",
+            Math.max(yielded, cur.rowsRead || 0));
+        }
+      })();
     }
     return cur;
   }
@@ -1375,7 +1591,7 @@ export class MtProtoState {
         await this.deleteJob(j);
       }
     }
-    const parked = await this.ctx.storage.list({ prefix: "parked:" });
+    const parked = await this.listKv({ prefix: "parked:" });
     for (const [k, v] of parked.entries()) {
       if (v && String(v.channelId) === String(channelId)
           && (v.msgIds || []).some((m) => msgIds.includes(m))) {
@@ -1625,7 +1841,7 @@ export class MtProtoState {
       console.error("relay album flush failed", String((err && err.message) || err)));
   }
   async flushRelayAlbums() {
-    const map = await this.ctx.storage.list({ prefix: "relay-album:" });
+    const map = await this.listKv({ prefix: "relay-album:" });
     const now = Date.now();
     let flushed = false;
     for (const [key, initial] of map.entries()) {
@@ -2370,7 +2586,7 @@ export class MtProtoState {
     return job;
   }
   async listJobs() {
-    const map = await this.ctx.storage.list({ prefix: "job:" });
+    const map = await this.listKv({ prefix: "job:" });
     return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
   }
   async saveJob(job, force = false) {
@@ -4622,7 +4838,7 @@ export class MtProtoState {
   // Requeue parked posts that were never delivered (e.g. Bale
   // permission_denied before the encrypted-zip fallback existed).
   async recoverParked() {
-    const map = await this.ctx.storage.list({ prefix: "parked:" });
+    const map = await this.listKv({ prefix: "parked:" });
     const channels = await this.channels();
     let enqueued = 0;
     for (const [key, rec] of map.entries()) {
@@ -5514,7 +5730,13 @@ export class MtProtoState {
       this.busy = false;
     }
   }
-  async alarm() { this.nextAlarmAt = 0; await this.tick(); }
+  async alarm() {
+    this.nextAlarmAt = 0;
+    this.bumpMetric("doRequests"); this.bumpMetric("doAlarms");
+    const t0 = Date.now();
+    try { await this.tick(); }
+    finally { this.bumpMetric("durationMs", Date.now() - t0); }
+  }
 
   // ---------- Bale settings UI (admin only) ----------
   mainMenu(settings, channels, routes = []) {
@@ -5712,11 +5934,25 @@ export class MtProtoState {
       ]},
     };
   }
-  async statusText() {
+  async statusText(exact = false) {
     const [settings, channels, s, jobs, lastDelivery, lastJobError] = await Promise.all([
       this.settings(), this.channels(), this.mt(), this.listJobs(),
       this.get("last-delivery", null), this.get("last-job-error", null)]);
     const locked = channels.filter((c) => c.locked).length;
+    const exactData = exact ? await this.cfExactLimits() : null;
+    const limits = await this.limitsStatus(exactData);
+    const faPct = (e) => `${e.percent.toLocaleString("fa-IR")}٪`;
+    const faNum = (n) => Math.round(n).toLocaleString("fa-IR");
+    const limitLines =
+      `📈 <b>سهمیه‌های امروز</b> (${exactData ? "عدد دقیق کلودفلر" : "برآورد داخلی"})\n` +
+      `درخواست ورکر: ${faNum(limits.workerRequests.used)} از ۱۰۰٬۰۰۰ (${faPct(limits.workerRequests)})\n` +
+      `درخواست دیتابیس: ${faNum(limits.doRequests.used)} از ۱۰۰٬۰۰۰ (${faPct(limits.doRequests)})\n` +
+      `زمان اجرای دیتابیس: ${faNum(limits.doDurationGbS.used)} از ۱۳٬۰۰۰ گیگابایت‌ثانیه (${faPct(limits.doDurationGbS)})\n` +
+      `نوشتن دیتابیس: ${faNum(limits.rowsWritten.used)} از ۱۰۰٬۰۰۰ (${faPct(limits.rowsWritten)})\n` +
+      `خواندن دیتابیس: ${faNum(limits.rowsRead.used)} از ۵٬۰۰۰٬۰۰۰ (${faPct(limits.rowsRead)})\n` +
+      `حجم دیتابیس: ${(limits.storedBytes.used / 1048576).toLocaleString("fa-IR", { maximumFractionDigits: 1 })} از ۵٬۱۲۰ مگابایت (${faPct(limits.storedBytes)})\n` +
+      `رویدادهای لاگ (برآورد): ${faNum(limits.observabilityEvents.used)} از ۲۰۰٬۰۰۰ (${faPct(limits.observabilityEvents)})\n` +
+      `ریست سهمیه‌ها: ۰۳:۳۰ بامداد\n`;
     return `📊 <b>وضعیت</b>\n\n` +
       `مانیتورینگ: ${settings.monitoring ? "🟢 روشن" : "🔴 خاموش"}` +
       `${settings.monitoringResync ? " (در حال همگام‌سازی شروع؛ پست‌های مدت خاموشی رد می‌شوند)" : ""}\n` +
@@ -5724,9 +5960,7 @@ export class MtProtoState {
       `فاصله بررسی: ${settings.monitoring && locked ? "هر ۱۰ ثانیه" : "هر ۵۵ ثانیه"}\n` +
       `آخرین بررسی: ${s.lastCheck ? new Date(s.lastCheck).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) : "—"}\n` +
       `آخرین بررسی موفق: ${s.lastOkAt ? new Date(s.lastOkAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) : "—"}\n` +
-      `صف ارسال: ${jobs.length} پست\n` +
-      `سهمیه دیتابیس امروز: حدود ${(await this.quotaStatus()).percent.toLocaleString("fa-IR")}٪ ` +
-      `(${(await this.quotaStatus()).writesToday.toLocaleString("fa-IR")} از ۱۰۰٬۰۰۰ نوشتن؛ ریست ۰۳:۳۰ بامداد)\n` +
+      `صف ارسال: ${jobs.length} پست\n` + limitLines +
       `رله گروه‌ها: ${(await this.groupRoutes()).filter((r) => r.enabled).length} مسیر روشن` +
       `${this.tgBotConfigured() ? "" : " (ربات تلگرام ست نشده)"}\n` +
       ((await this.get("bale-outage", null))
@@ -5997,7 +6231,7 @@ export class MtProtoState {
         const view = this.channelList(channels, 0, false);
         await send(view.text, view.markup);
       } else if (text === "/status") {
-        await send(await this.statusText(),
+        await send(await this.statusText(true),
           { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] });
       } else if (text === "/recoverparked") {
         const r = await this.recoverParked();
@@ -6269,7 +6503,7 @@ export class MtProtoState {
       view = this.mainMenu(settings, channels, routes);
       if (settings.monitoring) await this.alarmAt(Date.now() + 100);
     } else if (parts[0] === "st") {
-      view = { text: await this.statusText(),
+      view = { text: await this.statusText(true),
         markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] } };
     } else if (parts[0] === "help") {
       view = this.helpView(parts[1]);
@@ -6585,7 +6819,7 @@ export class MtProtoState {
       this.listJobs(), this.get("last-delivery", null),
       this.get("last-job-error", null), this.channels(), this.settings(),
       this.get("bale-outage", null), this.get("read-pending", {}),
-      this.ctx.storage.list({ prefix: "parked:" }),
+      this.listKv({ prefix: "parked:" }),
       this.get("channels-refresh", null),
       this.get("channels-refresh-result", null), this.groupRoutes(),
       this.lastRelayMem || this.get("last-relay-delivery", null),
@@ -6633,7 +6867,8 @@ export class MtProtoState {
       savedIntervalMs: settings.savedMonitoring ? 10_000 : MONITOR_SLOW_MS,
       savedLastCheckAt: (this.savedCheckMem || settings.savedCheckAt)
         ? new Date(this.savedCheckMem || settings.savedCheckAt).toISOString() : null,
-      quota: await this.quotaStatus(),
+      quota: await this.quotaStatus().then(({ metrics, ...q }) => q),
+      limits: await this.limitsStatus(null),
       quotaRescue: await this.get("quota-rescue", null)
         .then((r) => r && { level: r.level, percent: r.percent,
           pinned: !!r.pinned, pinError: r.pinError || null }),
@@ -6746,6 +6981,15 @@ export class MtProtoState {
   }
 
   async fetch(request) {
+    this.bumpMetric("doRequests");
+    if (request.headers.get("x-worker-req")) {
+      this.bumpMetric("workerRequests");
+    }
+    const t0 = Date.now();
+    try { return await this.fetchInner(request); }
+    finally { this.bumpMetric("durationMs", Date.now() - t0); }
+  }
+  async fetchInner(request) {
     const url = new URL(request.url);
     if (url.pathname === "/status") return Response.json(await this.status());
     if (url.pathname === "/debug" && request.method === "POST") {
@@ -6850,7 +7094,7 @@ export class MtProtoState {
       return Response.json(out);
     }
     if (url.pathname === "/parked" && request.method === "POST") {
-      const map = await this.ctx.storage.list({ prefix: "parked:" });
+      const map = await this.listKv({ prefix: "parked:" });
       return Response.json({ ok: true, parked: [...map.values()] });
     }
     if (url.pathname === "/routes" && request.method === "POST") {
@@ -6935,7 +7179,7 @@ export default {
     const url = new URL(request.url);
     const stub = env.MT_STATE.get(env.MT_STATE.idFromName("main"));
     if (url.pathname === "/" || url.pathname === "/status") {
-      try { return await stub.fetch("https://mtproto-state/status"); }
+      try { return await stub.fetch("https://mtproto-state/status", { headers: { "x-worker-req": "1" } }); }
       catch (err) {
         return Response.json({ ok:false, quotaExceeded:true,
           error:"Durable Objects free-tier daily rows-written quota exhausted; resets 00:00 UTC",
@@ -6946,7 +7190,7 @@ export default {
     if (url.pathname === balePathCache && request.method === "POST") {
       const body = await request.text();
       ctx.waitUntil(stub.fetch("https://mtproto-state/bale", {
-        method: "POST", headers: { "content-type": "application/json" }, body,
+        method: "POST", headers: { "content-type": "application/json", "x-worker-req": "1" }, body,
       }));
       return Response.json({ ok: true });
     }
@@ -6958,7 +7202,7 @@ export default {
       if (url.pathname === tgPath) {
         const body = await request.text();
         ctx.waitUntil(stub.fetch("https://mtproto-state/tgbot", {
-          method: "POST", headers: { "content-type": "application/json" }, body,
+          method: "POST", headers: { "content-type": "application/json", "x-worker-req": "1" }, body,
         }));
         return Response.json({ ok: true });
       }
@@ -6966,32 +7210,32 @@ export default {
     if (!seedPathCache) seedPathCache = `/seed/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
     if (url.pathname === seedPathCache && request.method === "POST") {
       return stub.fetch("https://mtproto-state/seed", {
-        method: "POST", headers: { "content-type": "application/json" },
+        method: "POST", headers: { "content-type": "application/json", "x-worker-req": "1" },
         body: await request.text(),
       });
     }
     const importPath = `/import-state/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
     if (url.pathname === importPath && request.method === "POST") {
       return stub.fetch("https://mtproto-state/import-state", {
-        method: "POST", headers: { "content-type": "application/json" },
+        method: "POST", headers: { "content-type": "application/json", "x-worker-req": "1" },
         body: await request.text(),
       });
     }
     const recoverPath = `/recover/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
     if (url.pathname === recoverPath && request.method === "POST") {
-      return stub.fetch("https://mtproto-state/recover", { method: "POST" });
+      return stub.fetch("https://mtproto-state/recover", { method: "POST", headers: { "x-worker-req": "1" } });
     }
     const debugPath = `/debug/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
     if (url.pathname === debugPath && request.method === "POST") {
       return stub.fetch("https://mtproto-state/debug", {
-        method: "POST", headers: { "content-type": "application/json" },
+        method: "POST", headers: { "content-type": "application/json", "x-worker-req": "1" },
         body: await request.text(),
       });
     }
     const recoverMsgPath = `/recovermsg/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
     if (url.pathname === recoverMsgPath && request.method === "POST") {
       return stub.fetch("https://mtproto-state/recovermsg", {
-        method: "POST", headers: { "content-type": "application/json" },
+        method: "POST", headers: { "content-type": "application/json", "x-worker-req": "1" },
         body: await request.text(),
       });
     }
