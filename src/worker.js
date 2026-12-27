@@ -261,6 +261,28 @@ export function faNum(n) {
 export function zipPartLine(partIdx, partCount) {
   return `📦 بخش ${faNum(partIdx + 1)} از ${faNum(partCount)}`;
 }
+// Spanned (multi-disk) ZIP delivery: data disks are named
+// file_<random>.z01/.z02/... and ONE small final disk
+// file_<random>.zip carries only the central directory + EOCD, so
+// opening that small .zip in ZArchiver/RAR/7-Zip joins and extracts
+// every part from the same folder. partCount here counts ALL upload
+// steps (data disks + final disk); captions number only data disks.
+export function spannedFinalLine(dataCount) {
+  return `📦 برای استخراج این فایل را باز کنید (${faNum(dataCount)} بخش)`;
+}
+export function zipUploadName(base, idx, partCount, fb = 0, spanned = false) {
+  const txtOuter = fb === 3 || fb === 4 || fb === 6;
+  const partTag = `part${String(idx + 1).padStart(3, "0")}`;
+  if (spanned && partCount > 1) {
+    if (idx >= partCount - 1) {
+      return txtOuter ? `${base}.zip.txt` : `${base}.zip`;
+    }
+    const zTag = `z${String(idx + 1).padStart(2, "0")}`;
+    return txtOuter ? `${base}.${zTag}.txt` : `${base}.${zTag}`;
+  }
+  const ext = txtOuter ? "txt" : "zip";
+  return partCount > 1 ? `${base}.${partTag}.${ext}` : `${base}.${ext}`;
+}
 // Split direct-file parts share one persisted random prefix per file
 // (e.g. file_<random>.mp4.part001), never the original filename. A
 // job already mid-split under the old naming keeps its old prefix so
@@ -4089,6 +4111,15 @@ export class MtProtoState {
       const isApk = /\.apk$/i.test(meta.filename || "");
       job.mode = (size > BALE_UPLOAD_SAFE_BYTES || isApk) && !(job.hasSticker && size <= BALE_UPLOAD_SAFE_BYTES)
         ? "zip" : "direct";
+      // Multipart files go as spanned ZIP: .z01.. data disks
+      // plus one small final .zip disk that joins/extracts them.
+      if (size > PART && !job.hasSticker) {
+        job.spannedZip = true;
+        job.mode = "zip";
+      }
+      job.partCountEstimate = job.spannedZip
+        ? this.zipSegments(job, { spanned: true }).dataDisks
+        : Math.max(1, Math.ceil(size / PART));
       if (job.hasSticker) {
         job.captionFollowUp = job.caption;
         job.captionFollowUpSent = false;
@@ -4176,10 +4207,21 @@ export class MtProtoState {
       job.captionOverflow = caption;
       job.captionTextIdx = 0;
     }
+    // Multipart files go as spanned ZIP (.z01.. data disks +
+    // one small final .zip disk), whatever the channel zip toggle
+    // says; single-part files keep their current format.
+    const estParts = multipartPartCount(job,
+      job.mode === "zip" ? this.zipSegments(job).total : null);
+    if (estParts > 1 && (job.mode === "zip" || job.mode === "direct")
+        && !job.hasSticker) {
+      job.spannedZip = true;
+      job.mode = "zip";
+    }
     // Multi-part files ask the owner first (channel/saved/group
     // monitored posts only; manual/direct links are user-initiated).
-    job.partCountEstimate = multipartPartCount(job,
-      job.mode === "zip" ? this.zipSegments(job).total : null);
+    job.partCountEstimate = job.spannedZip
+      ? this.zipSegments(job, { spanned: true }).dataDisks
+      : estParts;
     job.multipartAsk = !job.manualLink && !job.directLink
       && job.partCountEstimate > 1;
     // Quota rescue >70%: large media becomes summary+button/deferred
@@ -4799,7 +4841,15 @@ export class MtProtoState {
       }
     }
     const segments = [];
+    const spanned = !!opts.spanned;
+    const partSize = opts.partSize || job.partSize || PART;
     let offset = 0;
+    if (spanned) {
+      // Spanning signature at the very start of disk 0.
+      segments.push({ start: 0,
+        data: new Uint8Array([0x50, 0x4b, 0x07, 0x08]) });
+      offset = 4;
+    }
     const central = [];
     for (const e of entries) {
       const nameBytes = enc.encode(e.name);
@@ -4821,6 +4871,11 @@ export class MtProtoState {
       segments.push({ start: offset, data: nameBytes });
       offset += nameBytes.length;
       e.localOffset = offset - 30 - nameBytes.length;
+      // Central directory disk fields: which data disk the local
+      // header starts on, and its offset within that disk.
+      e.diskStart = spanned ? Math.floor(e.localOffset / partSize) : 0;
+      e.localOffsetDisk = spanned
+        ? e.localOffset - e.diskStart * partSize : e.localOffset;
       if (e.inline) segments.push({ start: offset, data: e.inline });
       else segments.push({ start: offset, fileIdx: e.fileIdx,
         rawFileIdx: e.rawFileIdx, size: e.size });
@@ -4833,6 +4888,15 @@ export class MtProtoState {
       central.push({ e, nameBytes });
     }
     const centralStart = offset;
+    // Spanned: the central directory lives ALONE on the final small
+    // disk. Segment coordinates place it at dataDisks*partSize so the
+    // existing part slicing yields data disks .z01.. (the last
+    // one short) plus one small final disk; the gap between the data
+    // stream end and that boundary belongs to no segment.
+    const dataDisks = spanned
+      ? Math.max(1, Math.ceil(centralStart / partSize)) : 0;
+    let coff = spanned ? dataDisks * partSize : offset;
+    const centralDiskStart = coff;
     for (const { e, nameBytes } of central) {
       const cd = new DataView(new ArrayBuffer(46));
       cd.setUint32(0, 0x02014b50, true);
@@ -4844,29 +4908,38 @@ export class MtProtoState {
       cd.setUint32(20, e.size, true);
       cd.setUint32(24, e.uncompSize || e.size, true);
       cd.setUint16(28, nameBytes.length, true);
-      cd.setUint32(42, e.localOffset, true);
+      cd.setUint16(34, e.diskStart || 0, true);
+      cd.setUint32(42, e.localOffsetDisk ?? e.localOffset, true);
       if (opts.descriptor && !e.inline) {
         // Central CRC is only final after the last data part is
         // downloaded; materialize these bytes at part-build time.
-        segments.push({ start: offset, centralEntry: e, nameBytes,
+        segments.push({ start: coff, centralEntry: e, nameBytes,
           size: 46 + nameBytes.length });
-        offset += 46 + nameBytes.length;
+        coff += 46 + nameBytes.length;
       } else {
-        segments.push({ start: offset, data: new Uint8Array(cd.buffer) });
-        offset += 46;
-        segments.push({ start: offset, data: nameBytes });
-        offset += nameBytes.length;
+        segments.push({ start: coff, data: new Uint8Array(cd.buffer) });
+        coff += 46;
+        segments.push({ start: coff, data: nameBytes });
+        coff += nameBytes.length;
       }
     }
     const end = new DataView(new ArrayBuffer(22));
     end.setUint32(0, 0x06054b50, true);
+    if (spanned) {
+      // This disk = final disk index; central directory starts on
+      // this same disk at offset 0.
+      end.setUint16(4, dataDisks, true);
+      end.setUint16(6, dataDisks, true);
+    }
     end.setUint16(8, entries.length, true);
     end.setUint16(10, entries.length, true);
-    end.setUint32(12, offset - centralStart, true);
-    end.setUint32(16, centralStart, true);
-    segments.push({ start: offset, data: new Uint8Array(end.buffer) });
-    offset += 22;
-    return { segments, total: offset };
+    end.setUint32(12, coff - centralDiskStart, true);
+    end.setUint32(16, spanned ? 0 : centralStart, true);
+    segments.push({ start: coff, data: new Uint8Array(end.buffer) });
+    coff += 22;
+    return { segments, total: coff, dataDisks: spanned ? dataDisks : null,
+      partCount: spanned ? dataDisks + 1
+        : Math.ceil(coff / partSize) };
   }
 
   // Download an exact byte range of one job file into memory (no temp
@@ -4952,7 +5025,8 @@ export class MtProtoState {
     cd.setUint32(20, e.size, true);
     cd.setUint32(24, e.uncompSize || e.size, true);
     cd.setUint16(28, nameBytes.length, true);
-    cd.setUint32(42, e.localOffset, true);
+    cd.setUint16(34, e.diskStart || 0, true);
+    cd.setUint32(42, e.localOffsetDisk ?? e.localOffset, true);
     return concatBytes([new Uint8Array(cd.buffer), nameBytes]);
   }
   descriptorBytes(crc, compSize, uncompSize) {
@@ -4967,7 +5041,8 @@ export class MtProtoState {
   // tracked tentatively and committed by the caller only after Bale
   // confirms the part, so a retry recomputes the same bytes.
   async materializeStreamZipPart(job, partIdx, baseCrc = null) {
-    const { segments, total } = this.zipSegments(job, { descriptor: true });
+    const { segments, total, partCount: segPartCount } = this.zipSegments(job,
+      { descriptor: true, spanned: !!job.spannedZip });
     const partSize = job.partSize || PART;
     const start = partIdx * partSize;
     const end = Math.min(total, start + partSize);
@@ -5010,7 +5085,7 @@ export class MtProtoState {
         }
       }
     }
-    return { parts, total, partCount: Math.ceil(total / partSize), crcCommit };
+    return { parts, total, partCount: segPartCount, crcCommit };
   }
   commitStreamCrc(job, commitMap = null) {
     const commit = commitMap
@@ -5039,7 +5114,8 @@ export class MtProtoState {
     this.closeDownloadPool();
   }
   zipPartBytes(job, partIdx) {
-    const { segments, total } = this.zipSegments(job);
+    const { segments, total, partCount: segPartCount } = this.zipSegments(job,
+      { spanned: !!job.spannedZip });
     const partSize = job.partSize || PART;
     const start = partIdx * partSize;
     const end = Math.min(total, start + partSize);
@@ -5059,7 +5135,7 @@ export class MtProtoState {
         parts.push(this.readRange(job, seg.fileIdx, from - seg.start, to - seg.start));
       }
     }
-    return { parts, total, partCount: Math.ceil(total / partSize) };
+    return { parts, total, partCount: segPartCount };
   }
 
   captionFor(job, extra = "", priorityLine = "") {
@@ -5155,9 +5231,9 @@ export class MtProtoState {
     return null;
   }
   zipPartCount(job) {
-    const { total } = this.zipSegments(job,
-      { descriptor: job.stage === "stream" });
-    return Math.ceil(total / (job.partSize || PART));
+    return this.zipSegments(job,
+      { descriptor: job.stage === "stream",
+        spanned: !!job.spannedZip }).partCount;
   }
   async prepareZipPartDesc(job, idx, baseCrc = null) {
     const fb = job.docFallback || 0;
@@ -5179,20 +5255,15 @@ export class MtProtoState {
       key: this.partKey(0, idx),
       nextKey: idx + 1 < partCount ? this.partKey(0, idx + 1) : null };
   }
-  zipPartForm(job, desc) {
-    const fb = desc.fb;
+  // Caption notes + priority line for one zip upload step. Spanned
+  // jobs: data disks are numbered بخش X از Y (Y = data disks), the
+  // small final .zip disk carries the extraction instruction.
+  zipCaptionParts(job, idx, partCount, fb) {
     const txtOuter = fb === 3 || fb === 4 || fb === 6;
-    const ext = txtOuter ? "txt" : "zip";
-    const mime = fb === 0 ? "application/zip"
-      : txtOuter ? "text/plain" : "application/octet-stream";
-    const partTag = `part${String(desc.idx + 1).padStart(3, "0")}`;
-    const name = desc.partCount > 1
-      ? `${job.zipBase}.${partTag}.${ext}` : `${job.zipBase}.${ext}`;
-    const form = new FormData();
-    form.append("chat_id", this.adminId());
-    form.append("document", new Blob(desc.parts, { type: mime }), name);
+    const spanned = !!job.spannedZip && partCount > 1;
+    const isFinal = spanned && idx >= partCount - 1;
     const notes = [];
-    if (desc.idx === 0 && fb >= 2) {
+    if (idx === 0 && fb >= 2) {
       const renamed = (job.files || [])
         .filter((f) => neutralInnerName(f.fileName || "") !== (f.fileName || ""))
         .map((f) => `${f.fileName} ← ${neutralInnerName(f.fileName)}`);
@@ -5200,12 +5271,36 @@ export class MtProtoState {
         notes.push(`⚠️ بله فایل اصلی را رد کرد؛ نام داخل زیپ تغییر کرد (${renamed.join("، ")}). بعد از استخراج، پسوند را به حالت اول برگردان.`);
       }
     }
-    if (desc.idx === 0 && fb >= 8) notes.push("🔐 زیپ رمزدار است؛ رمز: 1234");
-    if (desc.idx === 0 && txtOuter) {
-      notes.push("⚠️ پسوند بخش‌ها .txt است؛ بعد از دانلود همه بخش‌ها، آن‌ها را به هم بچسبان و پسوند فایل نهایی را .zip کن.");
+    if ((idx === 0 || isFinal) && fb >= 8) {
+      notes.push("🔐 زیپ رمزدار است؛ رمز: 1234");
     }
-    form.append("caption", this.captionFor(job, notes.join("\n"),
-      zipPartLine(desc.idx, desc.partCount)));
+    if (isFinal) {
+      notes.push(txtOuter
+        ? "⚠️ پسوند فایل‌ها .txt است؛ .txt را از همه بردار تا بخش‌ها .z01 و… و این فایل .zip شود، همه را در یک پوشه بگذار و این فایل زیپ را با ZArchiver یا RAR یا 7-Zip باز کن."
+        : "همه بخش‌ها و این فایل را در یک پوشه بگذار و این فایل زیپ را با ZArchiver یا RAR یا 7-Zip باز کن تا همه به هم بچسبند و استخراج شوند.");
+    } else if (idx === 0 && txtOuter) {
+      notes.push(spanned
+        ? "⚠️ پسوند بخش‌ها .txt است؛ بعد از دانلود همه، .txt را از اسم همه بردار."
+        : "⚠️ پسوند بخش‌ها .txt است؛ بعد از دانلود همه بخش‌ها، آن‌ها را به هم بچسبان و پسوند فایل نهایی را .zip کن.");
+    }
+    const priority = isFinal
+      ? spannedFinalLine(partCount - 1)
+      : zipPartLine(idx, spanned ? partCount - 1 : partCount);
+    return { notes, priority };
+  }
+  zipPartForm(job, desc) {
+    const fb = desc.fb;
+    const txtOuter = fb === 3 || fb === 4 || fb === 6;
+    const mime = fb === 0 ? "application/zip"
+      : txtOuter ? "text/plain" : "application/octet-stream";
+    const name = zipUploadName(job.zipBase, desc.idx, desc.partCount,
+      fb, !!job.spannedZip);
+    const form = new FormData();
+    form.append("chat_id", this.adminId());
+    form.append("document", new Blob(desc.parts, { type: mime }), name);
+    const { notes, priority } = this.zipCaptionParts(
+      job, desc.idx, desc.partCount, fb);
+    form.append("caption", this.captionFor(job, notes.join("\n"), priority));
     if (desc.idx >= desc.partCount - 1 && this.deleteButton(job)) {
       form.append("reply_markup", JSON.stringify(this.deleteButton(job)));
     }
@@ -5309,6 +5404,11 @@ export class MtProtoState {
       partCount = Math.max(1, Math.ceil(file.size / PART));
     } else return null;
     if (idx + 1 >= partCount) return null;
+    // Spanned final .zip disk is tiny and would land in chat before
+    // the last 15MiB data disk; send it alone, after that disk.
+    if (kind === "zip" && job.spannedZip && idx + 1 >= partCount - 1) {
+      return null;
+    }
     if ((job.partDone || []).includes(this.partKey(fileIdx, idx + 1))) {
       return null; // second already delivered; single path + normalize
     }
@@ -5567,7 +5667,6 @@ export class MtProtoState {
       } else {
         ({ parts, partCount } = this.zipPartBytes(job, job.partIdx));
       }
-      const partTag = `part${String(job.partIdx + 1).padStart(3, "0")}`;
       // Fallback ladder after Bale permission_denied (see
       // isBalePermissionDenied): 1 octet-stream, 2 blocked inner
       // extension renamed, 3 outer .txt name, 4 smaller 5MB parts,
@@ -5582,12 +5681,10 @@ export class MtProtoState {
         await this.saveJob(job, true); // persist before first send
       }
       const txtOuter = fb === 3 || fb === 4 || fb === 6;
-      const ext = txtOuter ? "txt" : "zip";
       const mime = fb === 0 ? "application/zip"
         : txtOuter ? "text/plain" : "application/octet-stream";
-      const name = partCount > 1
-        ? `${job.zipBase}.${partTag}.${ext}`
-        : `${job.zipBase}.${ext}`;
+      const name = zipUploadName(job.zipBase, job.partIdx, partCount,
+        fb, !!job.spannedZip);
       const form = new FormData();
       form.append("chat_id", this.adminId());
       form.append("document", new Blob(parts, { type: mime }), name);
@@ -5595,23 +5692,10 @@ export class MtProtoState {
         // Every part carries a caption with its part number (also
         // single-part zips: بخش ۱ از ۱), keeping channel/caption/
         // link info; the part line survives caption truncation.
-        const notes = [];
-        if (job.partIdx === 0 && fb >= 2) {
-          const renamed = (job.files || [])
-            .filter((f) => neutralInnerName(f.fileName || "") !== (f.fileName || ""))
-            .map((f) => `${f.fileName} ← ${neutralInnerName(f.fileName)}`);
-          if (renamed.length) {
-            notes.push(`⚠️ بله فایل اصلی را رد کرد؛ نام داخل زیپ تغییر کرد (${renamed.join("، ")}). بعد از استخراج، پسوند را به حالت اول برگردان.`);
-          }
-        }
-        if (job.partIdx === 0 && fb >= 8) {
-          notes.push("🔐 زیپ رمزدار است؛ رمز: 1234");
-        }
-        if (job.partIdx === 0 && txtOuter) {
-          notes.push("⚠️ پسوند بخش‌ها .txt است؛ بعد از دانلود همه بخش‌ها، آن‌ها را به هم بچسبان و پسوند فایل نهایی را .zip کن.");
-        }
-        form.append("caption", this.captionFor(job, notes.join("\n"),
-          zipPartLine(job.partIdx, partCount)));
+        // Spanned final disk carries the extraction instruction.
+        const { notes, priority } = this.zipCaptionParts(
+          job, job.partIdx, partCount, fb);
+        form.append("caption", this.captionFor(job, notes.join("\n"), priority));
       }
       if (job.partIdx >= partCount - 1 && this.deleteButton(job)) {
         form.append("reply_markup", JSON.stringify(this.deleteButton(job)));
@@ -5628,6 +5712,13 @@ export class MtProtoState {
             job.partIdx = 0;
             job.partSize = 5 * 1024 * 1024;
           } else if (job.docFallback === 5) {
+            job.partIdx = 0;
+            delete job.partSize;
+          } else if (job.docFallback === 7 && job.spannedZip) {
+            // Spanned jobs never degrade to raw direct parts (the
+            // small final .zip must stay the joiner): skip straight
+            // to the password spanned ZIP.
+            job.docFallback = 8;
             job.partIdx = 0;
             delete job.partSize;
           } else if (job.docFallback === 7) {
@@ -7903,7 +7994,7 @@ export class MtProtoState {
           `• زیپ روشن/خاموش (پیش‌فرض: خاموش)\n` +
           `• سقف حجم هر پست (پیش‌فرض: ${DEFAULT_CAP_MB}MB)\n` +
           "• فایل APK همیشه زیپ می‌شود.\n" +
-          "• فایل بزرگ‌تر از ۱۵MB در چند بخش می‌آید.\n\n" +
+          "• فایل بزرگ‌تر از ۱۵MB در چند بخش می‌آید: بخش‌های .z01 و .z02 و… و در آخر یک فایل زیپ کوچک؛ همه را در یک پوشه بگذار و فایل زیپ کوچک را با ZArchiver یا RAR یا 7-Zip باز کن تا همه به هم بچسبند و استخراج شوند.\n\n" +
           "🗑 زیر هر پست دکمه «حذف» هست؛ پست از چت و دیتابیس حذف می‌شود و دوباره ارسال نمی‌شود.\n" +
           "↩️ پستی که روی پست دیگری ریپلای شده باشد، لینک پست پاسخ‌داده‌شده همراهش می‌آید.",
       },
