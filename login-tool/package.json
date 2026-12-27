@@ -1,0 +1,1 @@
+{"dependencies":{"teleproto":"^1.237.0"},"description":"Local one-time Telegram login that creates a separate session for the tg-bale-relay Worker","engines":{"node":">=18"},"name":"tg-bale-login-tool","private":true,"scripts":{"start":"node login.mjs"},"type":"module","version":"1.0.0"}

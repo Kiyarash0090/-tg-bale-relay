@@ -1,0 +1,33 @@
+# MTProto relay Worker (Bale-controlled).
+# Separate from wrangler.toml (the legacy Bot API relay,
+# which needs KV + RunnerQueue/MessageQueue). This config is exactly the
+# resources: one Worker, one Durable Object class, one 1-minute cron,
+# secrets MT_SESSION + TG_API_ID + BALE_BOT_TOKEN + BALE_ADMIN_ID +
+# TG_BOT_TOKEN (separate Telegram relay bot; set via API, never in
+# this file). Free plan only.
+name = "tg-bale-relay"
+main = "src/worker.js"
+compatibility_date = "2026-11-08"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[[durable_objects.bindings]]
+name = "MT_STATE"
+class_name = "MtProtoState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MtProtoState"]
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+MTPROTO_ENABLED = "true"
+# شناسه عددی حساب‌های تلگرام مجاز برای دستور به ربات رله، با کاما جدا شود
+TG_ADMIN_IDS = ""
+
+[durable_objects.code_update_strategy]
+mode = "immediate"

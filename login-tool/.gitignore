@@ -1,0 +1,4 @@
+node_modules/
+# سشن یعنی دسترسی کامل به اکانت تلگرام؛ هرگز کامیت یا ارسال نشود
+session.txt
+channels.json

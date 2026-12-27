@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+.dev.vars
+# خروجی ابزار لاگین محلی؛ سشن یعنی دسترسی کامل به اکانت
+login-tool/session.txt
+login-tool/channels.json
+*.session
+
+.env
+.env.*
+!.env.example
+*.zip

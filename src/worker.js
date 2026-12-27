@@ -1,0 +1,5859 @@
+// tg-bale-relay Worker (second Cloudflare account): Telegram user-account
+// channel monitoring via MTProto + forwarding to Bale, controlled entirely
+// from the Bale bot by the single admin. Plus a two-way group relay
+// (Bale group <-> Telegram group) through a SEPARATE Telegram bot
+// (TG_BOT_TOKEN secret, inert until set); the user session is never
+// used for group relay.
+//
+// Free-plan shape: one Durable Object (SQLite) holds all state/settings/
+// queue/temp chunks; cron + DO alarm drive bounded steps (one
+// getDifference, a time-boxed burst of parallel 1MB download chunks
+// over reusable MTProto connections, or a burst of Bale part uploads).
+// Reconnecting per chunk cost ~0.55s/chunk (~0.9MB/s ceiling); a pool
+// of 8 persistent connections removes that fixed cost. Large files are
+// chunk-downloaded, stored-zipped and split into 15MB parts.
+
+import { invoke, MtConnection, parseSession, wrapInitConnection } from "./mtproto.js";
+import {
+  b64, unb64, encodeGetState, encodeGetDifference, encodeGetChannelDifference,
+  encodeExportAuthorization, encodeImportAuthorization, encodeGetFile,
+  encodeGetChannelMessages, encodeGetChannelHistory, parseChannelHistory,
+  encodeGetPeerDialogs, parsePeerDialogs, encodeReadHistory, parseBool,
+  encodeGetDialogs, parseDialogsPage,
+  parseDifference, parseChannelDifference,
+  parseGetState, parseExportedAuthorization, parseUploadFile, parseChannelMessages,
+  encodeResolveUsername, parseResolvedPeer,
+  encodeJoinChannel, encodeImportChatInvite, encodeGetHistory,
+  encodeSendMessageSelf, encodeSendMediaSelf,
+  encodeUploadSaveFilePart, encodeUploadSaveBigFilePart,
+  encodeGetMessages, parseUpdates, encodeGetChannels, parseChats,
+  buildInputMediaUploadedDocument, buildInputMediaUploadedPhoto,
+  buildDocumentAttributeVideo, buildDocumentAttributeAudio,
+  buildDocumentAttributeImageSize,
+} from "./tl.js";
+import { createAuthKey } from "./authkey.js";
+import {
+  pairRoute, findRouteByTg, findRouteByBale, routeLabel, isBotAuthored,
+  commandOf, isGroupChat, composeRelayBody, pickBotMedia, classifyTgError,
+  isTooBigForBotApi, TG_BOT_FILE_LIMIT, RELAY_ALBUM_DELAY_MS,
+  pickBotSpecial, specialPayload, specialFallbackText,
+  parseTelegramPostLink, renderTemplate, idReplyText, relaySendAttempts,
+  DEFAULT_HEADER_TEMPLATE, DEFAULT_FORWARD_TEMPLATE,
+} from "./relay.js";
+import {
+  parseAddChannelInput, validateDirectUrl, directFileMeta,
+  summaryText, replyLinkLine, fmtSize,
+} from "./features.js";
+
+const BALE_API = "https://tapi.bale.ai";
+const TG_API = "https://api.telegram.org";
+// Telegram user ids allowed to command the relay bot, from the
+// TG_ADMIN_IDS var (comma-separated). Silent to everyone else.
+const TG_ADMIN_IDS_DEFAULT = [];
+const ROUTE_COMMANDS = ["/link", "/on", "/off", "/unlink"];
+const CHUNK = 1024 * 1024; // MTProto download chunk (getFile max, % 1024 == 0)
+const DOWNLOAD_BURST_MS = 9_000; // parallel batches per alarm tick (<10s monitor cadence)
+const DOWNLOAD_PARALLEL = 1; // sequential reused connection: 4.38MB/s measured;
+// 8 parallel getFile RPCs immediately trigger FLOOD_WAIT_1
+const UPLOAD_BURST_MS = 9_000; // Bale parts back-to-back per alarm tick
+const JOB_ALARM_MS = 100; // next job step wake-up (was 1000)
+const ROW = 64 * 1024; // legacy DO SQLite blob row size (in-flight jobs)
+const ROW_NEW = 1024 * 1024; // new jobs: one 1MB row per download chunk
+const PART = 15 * 1024 * 1024; // Bale upload part size
+const PAGE = 8;
+const MONITOR_FAST_MS = 10_000; // near-realtime: monitoring on + >=1 locked
+const MONITOR_SLOW_MS = 55_000; // quota-saving fallback otherwise
+const MONITOR_MS = MONITOR_SLOW_MS;
+const CAP_CHOICES = [20, 50, 100, 200, 500];
+const DEFAULT_CAP_MB = 100;
+const BALE_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000];
+const BALE_PERMANENT_MAX_ATTEMPTS = 3;
+
+// ---------- CRC32 (for stored ZIP) ----------
+const CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  CRC_TABLE[n] = c;
+}
+function crcUpdate(crc, data) {
+  let c = crc ^ 0xffffffff;
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+const esc = (s) => String(s ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
+const trunc = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
+const fmtMB = (bytes) => `${(bytes / 1048576).toFixed(bytes >= 10485760 ? 0 : 1)}MB`;
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+
+// ---------- caption hyperlink expansion ----------
+// Telegram textUrl entities hide the URL behind link text; Bale captions
+// show it expanded on its own line: 🔗 <link text> (<url>). Offsets are
+// UTF-16 code units = JS string indexes, so slicing is emoji-safe.
+export function expandEntities(text, entities) {
+  const src = String(text || "");
+  const links = (entities || [])
+    .filter((e) => e && e.kind === "textUrl" && e.url
+      && Number.isInteger(e.offset) && Number.isInteger(e.length)
+      && e.offset >= 0 && e.length > 0 && e.offset + e.length <= src.length)
+    .sort((a, b) => a.offset - b.offset || b.length - a.length);
+  if (!links.length) return src;
+  let out = "";
+  let pos = 0;
+  for (const e of links) {
+    if (e.offset < pos) continue; // overlapping entity: first one wins
+    const label = src.slice(e.offset, e.offset + e.length).trim();
+    const url = String(e.url).trim();
+    out += src.slice(pos, e.offset);
+    if (!label || label === url || label.includes(url)) {
+      out += label || url; // already visible: do not duplicate
+    } else {
+      // Put the expanded link on its own line unless it already is.
+      out = out.replace(/[ \t]+$/, "");
+      const before = out.length && !out.endsWith("\n") ? "\n" : "";
+      out += `${before}🔗 ${label} (${url})`;
+    }
+    pos = e.offset + e.length;
+  }
+  out += src.slice(pos);
+  return out.replace(/\n{3,}/g, "\n\n");
+}
+export function expandedText(msg) {
+  return expandEntities(msg && msg.text, msg && msg.entities);
+}
+
+// ---------- Bale error classification ----------
+// Transient = Bale/network trouble that can heal: the job must stay in
+// queue indefinitely. Permanent = payload/account problem that retrying
+// will never fix: bounded attempts, then park with a record.
+export function classifyBaleError(err) {
+  const status = err && err.baleStatus;
+  const desc = String((err && err.message) || err || "").toLowerCase();
+  if (err && err.baleMethod) {
+    if (status === 429 || status === 408 || (status >= 500 && status <= 599)) return "transient";
+    if (/too many requests|retry after|timeout|timed out|temporarily|service unavailable|bad gateway|gateway timeout|internal server error|no message_id/.test(desc)) return "transient";
+    if (status >= 400 && status < 500) return "permanent";
+    if (!status) return "transient"; // fetch itself failed: network/DNS/TLS
+    return "transient";
+  }
+  return null; // not a Bale error
+}
+export function baleBackoffMs(attempt) {
+  const base = BALE_BACKOFF_MS[Math.min(attempt, BALE_BACKOFF_MS.length - 1)];
+  return Math.round(base * (0.85 + Math.random() * 0.3)); // ±15% jitter
+}
+// Bale rejects some documents outright (Forbidden: permission_denied) —
+// e.g. a stored ZIP carrying an .apk, or a filename/extension it does
+// not allow. That is not a reason to park the post: the upload paths
+// walk a repackaging fallback chain (neutral name -> renamed inner
+// extension -> neutral outer extension -> smaller parts) and only
+// park when every variant was refused.
+export function isBalePermissionDenied(err) {
+  return !!(err && err.baleMethod
+    && /permission_denied|forbidden/i.test(String(err.message || err)));
+}
+const BLOCKED_EXTS = new Set(["apk", "exe", "msi", "bat", "cmd", "com",
+  "scr", "jar", "dmg", "pkg", "deb", "rpm", "sh", "ps1", "vbs", "js",
+  "wsf", "hta", "cpl", "dll", "sys", "appimage"]);
+// Rename a blocked extension to a neutral one of the SAME length
+// (.apk -> .bin) so ZIP segment offsets/part boundaries do not move
+// when the fallback kicks in mid-upload.
+export function neutralInnerName(name) {
+  const m = /^(.*)\.([A-Za-z0-9]{1,10})$/.exec(String(name || ""));
+  if (!m || !BLOCKED_EXTS.has(m[2].toLowerCase())) return name;
+  const ext = "bin".slice(0, m[2].length).padEnd(m[2].length, "n");
+  return `${m[1]}.${ext}`;
+}
+
+export class MtProtoState {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.busy = false;
+    this.processingJobs = new Set(); // job ids in-flight (tick vs relay lane)
+    this.albumLocks = new Map(); // per-album buffer mutex (concurrent updates)
+    this.baleOutageKnown = undefined; // cached: skip storage reads per send
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS chunks (
+      job TEXT NOT NULL, file INTEGER NOT NULL, idx INTEGER NOT NULL,
+      data BLOB NOT NULL, PRIMARY KEY (job, file, idx))`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS seen (
+      k TEXT PRIMARY KEY, ts INTEGER NOT NULL)`);
+  }
+
+  // ---------- storage helpers ----------
+  async get(key, fallback) {
+    const v = await this.ctx.storage.get(key);
+    return v === undefined ? fallback : v;
+  }
+  async settings() { return this.get("settings", { monitoring: true }); }
+  // Resume baseline: turning monitoring back on must NOT transfer
+  // posts published while it was off. The baseline timestamp is set
+  // at the off->on transition; acceptMessages drops anything older,
+  // and monitoringResyncStep re-syncs account + per-channel pts to
+  // "now" before normal monitoring resumes. Jobs already queued
+  // before turning off are untouched and keep delivering.
+  monitoringBaselineSec(settings) {
+    const at = settings && settings.monitoringBaselineAt;
+    return at ? Math.floor(at / 1000) : 0;
+  }
+  async setMonitoring(enabled, now = Date.now(), opts = {}) {
+    const settings = await this.settings();
+    if (!enabled) {
+      settings.monitoring = false;
+      settings.monitoringOffAt = now;
+      delete settings.monitoringResync;
+      await this.ctx.storage.put("settings", settings);
+      return settings;
+    }
+    if (settings.monitoring) return settings; // already on: no re-baseline
+    const channels = await this.channels();
+    settings.monitoring = true;
+    settings.monitoringBaselineAt = now;
+    settings.monitoringResync = {
+      baselineAt: now,
+      startedAt: now,
+      accountDone: false,
+      dialogsDone: false,
+      dialogOffsetDate: 0,
+      dialogOffsetId: 0,
+      dialogOffsetPeer: null,
+      dialogSeenKeys: [],
+      dialogPages: 0,
+      remaining: channels.filter((c) => c.locked).map((c) => String(c.id)),
+      done: [],
+      failed: [],
+      attempts: {},
+      nextAt: 0,
+    };
+    await this.ctx.storage.put("settings", settings);
+    // Recovery queues from before/during the off period must not
+    // resurrect off-period posts after resume. Queued jobs stay.
+    await this.ctx.storage.delete("pending-channel-diff");
+    await this.ctx.storage.delete("pending-history-recovery");
+    const mt = await this.mt();
+    if (mt.slicePending) {
+      delete mt.slicePending;
+      await this.ctx.storage.put("mtproto-state", mt);
+    }
+    await this.ctx.storage.setAlarm(now + 100).catch(() => {});
+    // Start notice goes out NOW, in the tap invocation itself. The
+    // pts resync continues in the background (baseline date filter
+    // already blocks off-period posts); waiting for 50+ channels to
+    // sync made this message arrive minutes late.
+    if (opts.notify !== false) {
+      await this.baleSend(
+        "▶️ مانیتورینگ شروع شد؛ پست‌های مدت خاموشی منتقل نمی‌شوند.")
+        .catch((err) => console.error("monitoring start notice failed",
+          String((err && err.message) || err)));
+    }
+    return settings;
+  }
+  async openMonitorConnection() {
+    const r = await this.resolveDcAuth(null);
+    return MtConnection.open(null, {
+      auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId,
+      timeoutMs: 25_000,
+    });
+  }
+  // Zip default: OFF for a channel that was never explicitly configured.
+  // Channels already locked when this default changed (or with zip
+  // explicitly off, the only explicit state distinguishable from the old
+  // zip-on default) are marked zipConfigured by a one-time migration so
+  // their effective setting is preserved; an explicit toggle in channel
+  // settings sets zipConfigured and then persists across unlock/relock.
+  zipEnabled(c) { return !!(c && c.zipConfigured && c.zip !== false); }
+  async channels() {
+    const channels = await this.get("channels", []);
+    if (channels.length && !(await this.get("zip-default-off-v1", false))) {
+      for (const c of channels) {
+        if (c.locked || c.zip === false) {
+          if (c.zip === undefined) c.zip = true;
+          c.zipConfigured = true;
+        } else {
+          c.zip = false;
+          c.zipConfigured = false;
+        }
+      }
+      await this.ctx.storage.put("channels", channels);
+      await this.ctx.storage.put("zip-default-off-v1", true);
+    }
+    return channels;
+  }
+  // Refresh registry from Telegram dialogs so channels joined after the
+  // initial login appear without re-login. Existing entries keep
+  // locked/settings/pts; only title/username/accessHash are updated.
+  // Channels absent from dialogs are kept (archived/folder/left views
+  // must not silently drop a locked channel). One 50-dialog page per
+  // alarm tick: a full getDialogs parse in a fetch invocation exceeded
+  // the free-plan CPU limit (Error 1101).
+  async startChannelRefresh(notify) {
+    const existing = await this.get("channels-refresh", null);
+    if (existing) return { started: false, alreadyRunning: true };
+    await this.ctx.storage.put("channels-refresh", {
+      offsetDate: 0, offsetId: 0, offsetPeer: null, seenKeys: [],
+      added: 0, updated: 0, dialogsSeen: 0, pages: 0,
+      notify: !!notify, startedAt: Date.now(),
+    });
+    await this.ctx.storage.setAlarm(Date.now() + 100);
+    return { started: true };
+  }
+  async channelRefreshStep() {
+    const st = await this.get("channels-refresh", null);
+    if (!st) return;
+    try {
+      const res = await this.rpc(
+        encodeGetDialogs({ offsetDate: st.offsetDate, offsetId: st.offsetId,
+          offsetPeer: st.offsetPeer, limit: 50 }),
+        { decode: parseDialogsPage });
+      st.pages++;
+      st.dialogsSeen += res.dialogs.length;
+      const channels = await this.channels();
+      const byId = new Map(channels.map((c) => [String(c.id), c]));
+      for (const fresh of res.channels) {
+        const cur = byId.get(String(fresh.id));
+        if (cur) {
+          if (cur.title !== fresh.title || cur.username !== fresh.username
+            || String(cur.accessHash) !== String(fresh.accessHash)
+            || cur.kind !== (fresh.kind || "channel")) {
+            cur.title = fresh.title;
+            cur.username = fresh.username;
+            if (fresh.accessHash) cur.accessHash = String(fresh.accessHash);
+            cur.kind = fresh.kind || "channel";
+            cur.isGroup = !!fresh.isGroup;
+            st.updated++;
+          }
+        } else {
+          const entry = {
+            id: String(fresh.id),
+            accessHash: fresh.accessHash ? String(fresh.accessHash) : null,
+            kind: fresh.kind || "channel", isGroup: !!fresh.isGroup,
+            title: fresh.title, username: fresh.username,
+            locked: false, zip: false, zipConfigured: false,
+            capMB: DEFAULT_CAP_MB, pts: 0,
+          };
+          channels.push(entry);
+          byId.set(entry.id, entry);
+          st.added++;
+        }
+      }
+      await this.ctx.storage.put("channels", channels);
+      const last = res.dialogs[res.dialogs.length - 1];
+      const key = last && `${last.peerKind}:${last.peerId}:${last.topMessage}`;
+      const msg = last && res.messages.find((m) => m.peerKind === last.peerKind
+        && String(m.peerId) === String(last.peerId) && m.id === last.topMessage);
+      const done = !last || res.dialogs.length < 50 || !msg
+        || st.seenKeys.includes(key) || st.pages >= 20;
+      if (done) {
+        await this.ctx.storage.delete("channels-refresh");
+        const result = { total: channels.length, added: st.added,
+          updated: st.updated, dialogsSeen: st.dialogsSeen, pages: st.pages,
+          locked: channels.filter((c) => c.locked).length, at: Date.now() };
+        await this.ctx.storage.put("channels-refresh-result", result);
+        console.log("channels refreshed", JSON.stringify(result));
+        if (st.notify) {
+          const view = this.channelList(channels, 0, false);
+          await this.baleSend(
+            `🔄 لیست کانال‌ها به‌روز شد: ${result.total} کانال (${result.added} کانال جدید).\n\n${view.text}`,
+            view.markup).catch((err) => console.error("refresh notify failed",
+              String((err && err.message) || err)));
+        }
+        return;
+      }
+      st.seenKeys.push(key);
+      st.offsetDate = msg.date;
+      st.offsetId = last.topMessage;
+      st.offsetPeer = { kind: last.peerKind, id: last.peerId,
+        accessHash: res.peerAccess.get(`${last.peerKind}:${last.peerId}`) || 0 };
+      await this.ctx.storage.put("channels-refresh", st);
+    } catch (err) {
+      console.error("channel refresh failed", String((err && err.message) || err));
+      await this.ctx.storage.delete("channels-refresh");
+      await this.ctx.storage.put("channels-refresh-result",
+        { error: String((err && err.message) || err), at: Date.now() });
+      if (st.notify) {
+        await this.baleSend("⚠️ به‌روزرسانی لیست کانال‌ها ناموفق بود؛ دوباره تلاش کن.")
+          .catch(() => {});
+      }
+    }
+  }
+  async mt() { return this.get("mtproto-state", {}); }
+  adminId() { return String(this.env.BALE_ADMIN_ID || ""); }
+  tgAdminIds() {
+    const fromEnv = String(this.env.TG_ADMIN_IDS || "")
+      .split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+    return new Set([...TG_ADMIN_IDS_DEFAULT, ...fromEnv]);
+  }
+
+  // Bale owner = BALE_ADMIN_ID secret, the only admin with full
+  // settings access. Everyone else who receives channel posts is a
+  // plain recipient: only /id and a simple /start answer them, no
+  // menu/settings, and manual t.me / direct-link content never goes
+  // to them. Owner is always recipient #1 and cannot be removed.
+  // Each extra recipient: {id, enabled, title}. Fan-out copies the
+  // owner's delivered messages with copyMessage, so files upload once.
+  async recipients() {
+    let list = await this.get("bale-recipients", []);
+    list = Array.isArray(list) ? list.filter((r) => r && r.id) : [];
+    // One-time migration: former "limited admins" become recipients
+    // so they keep receiving channel posts under the unified section.
+    if (!(await this.get("recipients-migrated-v1", false))) {
+      const extra = await this.get("bale-admins", []);
+      const fromEnv = String(this.env.BALE_ADMIN_IDS || "")
+        .split(",").flatMap((x) => x.trim().split(" "))
+        .map((x) => x.trim()).filter(Boolean);
+      const seen = new Set(list.map((r) => String(r.id)));
+      for (const id of [...fromEnv,
+          ...(Array.isArray(extra) ? extra.map(String) : [])]) {
+        if (!id || id === this.adminId() || seen.has(id)) continue;
+        seen.add(id);
+        list.push({ id, enabled: true, title: null });
+      }
+      await this.saveRecipients(list);
+      await this.ctx.storage.delete("bale-admins");
+      await this.ctx.storage.put("recipients-migrated-v1", true);
+    }
+    return list;
+  }
+  async saveRecipients(list) {
+    await this.ctx.storage.put("bale-recipients", list);
+  }
+  async isBaleAdmin(id) { // owner only
+    return !!id && String(id) === this.adminId();
+  }
+  async isRecipient(id) {
+    return !!id && String(id) !== this.adminId()
+      && (await this.recipients()).some((r) => String(r.id) === String(id));
+  }
+  async templateSettings() {
+    const t = await this.get("template-settings", {});
+    return {
+      header: typeof t.header === "string" && t.header
+        ? t.header : DEFAULT_HEADER_TEMPLATE,
+      forward: typeof t.forward === "string" && t.forward
+        ? t.forward : DEFAULT_FORWARD_TEMPLATE,
+      captionPrefix: typeof t.captionPrefix === "string" ? t.captionPrefix : "",
+      showSender: t.showSender !== false,
+    };
+  }
+  async saveTemplateSettings(t) {
+    await this.ctx.storage.put("template-settings", t);
+  }
+  postLinkFor(channelId, username, msgId) {
+    return username
+      ? `https://t.me/${username}${msgId ? `/${msgId}` : ""}`
+      : `https://t.me/c/${channelId}${msgId ? `/${msgId}` : ""}`;
+  }
+  // Link to the post this one replies to (same channel unless the
+  // reply header names another peer). Empty when not a reply.
+  replyLinkFor(job) {
+    const m = (job.messages || []).find((x) => x && x.replyToMsgId);
+    if (!m) return "";
+    const peer = m.replyToPeer;
+    if (peer && peer.kind === "channel" && String(peer.id) !== String(job.channelId)) {
+      return `https://t.me/c/${peer.id}/${m.replyToMsgId}`;
+    }
+    return this.postLinkFor(job.channelId, job.username, m.replyToMsgId);
+  }
+  headerFor(job) {
+    const t = job.template || {};
+    const msgId = (job.messages && job.messages[0] && job.messages[0].id) || null;
+    const link = job.username
+      ? `https://t.me/${job.username}${msgId ? `/${msgId}` : ""}`
+      : `https://t.me/c/${job.channelId}${msgId ? `/${msgId}` : ""}`;
+    return renderTemplate(t.header || DEFAULT_HEADER_TEMPLATE, {
+      title: job.title || "", username: job.username || "",
+      link, id: String(job.channelId || ""),
+    }) || `📢 ${job.title || ""}`;
+  }
+  // /id is open to everyone; trivial per-user rate limit via seen table.
+  idRateLimited(platform, chatId, userId) {
+    const bucket = Math.floor(Date.now() / 60_000);
+    const key = `id-rate:${platform}:${chatId}:${userId}:${bucket}`;
+    if (this.isSeen(key, 0)) return true;
+    this.markSeen(key, 0);
+    return false;
+  }
+  // Group-admin check for route commands, fail-closed (original relay
+  // behavior): an unverifiable caller must not re-point a route.
+  async isBaleGroupAdmin(chatId, userId) {
+    if (await this.isBaleAdmin(userId)) return true;
+    try {
+      const member = await this.bale("getChatMember", {
+        chat_id: chatId, user_id: userId,
+      });
+      return member && (member.status === "administrator"
+        || member.status === "creator");
+    } catch { return false; }
+  }
+  async isTgGroupAdmin(chatId, userId) {
+    if (userId && this.tgAdminIds().has(String(userId))) return true;
+    try {
+      const member = await this.tgBot("getChatMember", {
+        chat_id: chatId, user_id: userId,
+      });
+      return member && (member.status === "administrator"
+        || member.status === "creator");
+    } catch { return false; }
+  }
+
+  // Near-realtime cadence: 10s only while monitoring is on and at least
+  // one channel is locked; otherwise slow polling saves free quota.
+  monitorIntervalMs(settings, channels) {
+    const locked = channels.some((c) => c.locked);
+    return settings.monitoring && locked ? MONITOR_FAST_MS : MONITOR_SLOW_MS;
+  }
+  // Earliest time the next getDifference may run, honoring flood/backoff.
+  nextMonitorAt(settings, channels, s) {
+    const due = (s.lastCheck || 0) + this.monitorIntervalMs(settings, channels);
+    return Math.max(due, s.floodUntil || 0, s.backoffUntil || 0);
+  }
+
+  // ---------- Bale API ----------
+  async bale(method, payload, form) {
+    const url = `${BALE_API}/bot${this.env.BALE_BOT_TOKEN}/${method}`;
+    const init = form
+      ? { method: "POST", body: form }
+      : {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        };
+    let res;
+    try {
+      res = await fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
+    } catch (cause) {
+      const err = new Error(`bale ${method}: network ${String((cause && cause.message) || cause).slice(0, 120)}`);
+      err.baleMethod = method; err.baleStatus = 0;
+      throw err;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) {
+      const retryAfter = data.parameters && data.parameters.retry_after;
+      const err = new Error(`bale ${method}: ${data.description || res.status}` +
+        (retryAfter ? ` retry after ${retryAfter}` : ""));
+      err.baleMethod = method;
+      err.baleStatus = res.status;
+      err.baleRetryAfter = retryAfter || null;
+      throw err;
+    }
+    // A send only counts as delivered when Bale confirms with a message_id.
+    if (/^send/.test(method)) {
+      const ids = (Array.isArray(data.result) ? data.result : [data.result])
+        .map((m) => m && m.message_id).filter((v) => v !== undefined && v !== null);
+      if (!ids.length) {
+        const err = new Error(`bale ${method}: ok but no message_id`);
+        err.baleMethod = method; err.baleStatus = res.status;
+        throw err;
+      }
+      await this.noteBaleRecovered();
+    }
+    return data.result;
+  }
+  // One warning attempt per Bale outage episode (it can only land once
+  // Bale is back, so the recovery notice below is the reliable signal).
+  async noteBaleOutage(job, err) {
+    const episode = await this.get("bale-outage", null);
+    if (episode) return episode;
+    const fresh = { since: Date.now(), jobId: job ? job.id : null,
+      error: String((err && err.message) || err).slice(0, 160) };
+    await this.ctx.storage.put("bale-outage", fresh);
+    this.baleOutageKnown = true;
+    console.error("bale outage episode started", fresh.error);
+    // One warning attempt per episode. If Bale is fully down it cannot
+    // land; the recovery notice below is then the signal.
+    await this.warn("بله در دسترس نیست؛ پست‌ها در صف می‌مانند و بعد از رفع مشکل ارسال می‌شوند.");
+    return fresh;
+  }
+  async noteBaleRecovered() {
+    if (this.baleOutageKnown === false) return;
+    const episode = await this.get("bale-outage", null);
+    const pendingNotice = await this.get("bale-recovery-notice", null);
+    if (!episode && !pendingNotice) { this.baleOutageKnown = false; return; }
+    this.baleOutageKnown = true;
+    const jobs = await this.listJobs();
+    if (episode) {
+      await this.ctx.storage.delete("bale-outage");
+      await this.ctx.storage.delete("bale-down-until");
+      console.log("bale recovered, queued jobs", jobs.length);
+    }
+    const since = (episode && episode.since) || (pendingNotice && pendingNotice.since);
+    if (jobs.length > 1) {
+      // Do not interleave the notice between parts of a multi-part
+      // upload; send it when the queue has drained to the last job.
+      if (!pendingNotice) {
+        await this.ctx.storage.put("bale-recovery-notice", { since });
+      }
+      return;
+    }
+    await this.ctx.storage.delete("bale-recovery-notice");
+    const mins = Math.max(1, Math.round((Date.now() - since) / 60_000));
+    try {
+      await this.bale("sendMessage", {
+        chat_id: this.adminId(), parse_mode: "HTML",
+        text: `✅ بله دوباره در دسترس است؛ ارسال صف ادامه پیدا کرد. ` +
+          `(اختلال حدود ${mins} دقیقه)`,
+      });
+    } catch (err) {
+      console.error("bale recovery notice failed", String((err && err.message) || err));
+    }
+  }
+  async recordDelivery(job, method, result) {
+    const ids = (Array.isArray(result) ? result : [result])
+      .map((m) => m && m.message_id).filter((v) => v !== undefined && v !== null);
+    // Remember every message sent to the owner for this job so the
+    // recipient fan-out can copyMessage them without re-uploading.
+    if (job && ids.length && job.kind !== "fanout") {
+      job.sentIds = [...(job.sentIds || []), ...ids];
+      // Persist Bale message ids per post for the 🗑 delete button
+      // (owner chat only; recipient copies get no button).
+      if (job.kind !== "group-relay" && job.messages && job.messages.length
+          && /^\d+$/.test(String(job.channelId))) {
+        const key = `postmsgs:${job.channelId}:${(job.messages[0] && job.messages[0].id) || job.id}`;
+        const cur = await this.get(key, null);
+        const merged = [...new Set([...((cur && cur.ids) || []), ...ids])];
+        await this.ctx.storage.put(key, {
+          chatId: this.adminId(), ids: merged,
+          msgIds: job.messages.map((m) => m.id), title: job.title || null,
+          at: Date.now(),
+        });
+      }
+    }
+    await this.ctx.storage.put("last-delivery", {
+      at: Date.now(), method, ok: true, messageIds: ids,
+      jobId: job ? job.id : null,
+      channelId: job ? String(job.channelId) : null,
+      msgIds: job ? job.messages.map((m) => m.id) : [],
+    });
+    console.log("bale delivered", method, "message_ids", ids.join(","));
+  }
+  async markJobDelivered(job) {
+    let maxId = 0;
+    for (const m of job.messages) {
+      await this.ctx.storage.put(`delivered:${job.channelId}:${m.id}`, Date.now());
+      if (m.id > maxId) maxId = m.id;
+    }
+    // Mark the channel read in Telegram only after Bale confirmed the
+    // delivery, so read ticks on his phone mean the bot is alive.
+    // Coalesced per channel (album = highest id) and processed by tick.
+    if (maxId) {
+      const pending = await this.get("read-pending", {});
+      const cur = pending[String(job.channelId)];
+      pending[String(job.channelId)] = {
+        maxId: Math.max(maxId, (cur && cur.maxId) || 0),
+        readyAt: Date.now() + 2_000, // coalesce bursts
+        attempts: (cur && cur.attempts) || 0,
+      };
+      await this.ctx.storage.put("read-pending", pending);
+      const channels = await this.channels();
+      const ch = channels.find((c) => String(c.id) === String(job.channelId));
+      if (ch && maxId > (ch.lastDeliveredId || 0)) {
+        ch.lastDeliveredId = maxId;
+        await this.ctx.storage.put("channels", channels);
+      }
+    }
+  }
+  // Send any caption overflow text, then finish. Returns true when the
+  // job is fully delivered and deleted.
+  async completeJob(job) {
+    if (job.captionOverflow && !job.captionOverflowSent) {
+      const full = `📢 <b>${esc(job.title)}</b>\n\n${esc(job.captionOverflow)}`;
+      const chunks = [];
+      for (let i = 0; i < full.length; i += 3800) chunks.push(full.slice(i, i + 3800));
+      job.captionTextIdx = job.captionTextIdx || 0;
+      const result = await this.baleSend(chunks[job.captionTextIdx] || chunks[0],
+        job.captionTextIdx >= chunks.length - 1 ? this.deleteButton(job) : null);
+      await this.recordDelivery(job, "sendMessage(caption)", result);
+      job.captionTextIdx++;
+      if (job.captionTextIdx < chunks.length) { await this.saveJob(job); return false; }
+      job.captionOverflowSent = true;
+    }
+    if (job.captionFollowUp !== undefined && !job.captionFollowUpSent) {
+      // Sticker attribution: sendSticker has no caption, so the channel
+      // title (+ caption text if any) follows as its own message. It is
+      // part of the job: delivery/read-mark only after it lands too.
+      const body = job.captionFollowUp
+        ? `📢 <b>${esc(job.title)}</b>\n\n${esc(job.captionFollowUp)}`
+        : `📢 <b>${esc(job.title)}</b>`;
+      const chunks = [];
+      for (let i = 0; i < body.length; i += 3800) chunks.push(body.slice(i, i + 3800));
+      job.captionTextIdx = job.captionTextIdx || 0;
+      const result = await this.baleSend(chunks[job.captionTextIdx] || chunks[0],
+        job.captionTextIdx >= chunks.length - 1 ? this.deleteButton(job) : null);
+      await this.recordDelivery(job, "sendMessage(sticker-caption)", result);
+      job.captionTextIdx++;
+      if (job.captionTextIdx < chunks.length) { await this.saveJob(job); return false; }
+      job.captionFollowUpSent = true;
+    }
+    await this.markJobDelivered(job);
+    // Recipient fan-out: copy the owner's delivered messages to every
+    // enabled extra recipient as its own queued job, so one blocked
+    // recipient never blocks the owner delivery or the other copies.
+    // Fan-out to recipients. Manual t.me link
+    // transfers go ONLY to the owner, and a channel whose
+    // «ارسال به بقیه» toggle is off stays owner-only too.
+    if (!job.noFanout && !job.manualLink && job.shareToOthers !== false
+        && job.sentIds && job.sentIds.length) {
+      const seenIds = new Set([this.adminId()]);
+      const extras = [];
+      for (const r of await this.recipients()) {
+        if (r.enabled === false || seenIds.has(String(r.id))) continue;
+        seenIds.add(String(r.id)); extras.push(r);
+      }
+      if (extras.length) {
+        await this.enqueue({
+          kind: "fanout", stage: "fanout",
+          channelId: `fanout:${job.channelId}`,
+          title: job.title, username: job.username || null,
+          messages: job.messages.map((m) => ({ id: m.id })),
+          sourceChat: this.adminId(),
+          sourceIds: [...job.sentIds],
+          fanoutRecipients: extras.map((r) => ({
+            id: String(r.id), title: r.title || null,
+          })),
+          recipientIdx: 0, copyIdx: 0, recipientAttempts: 0,
+          fanoutResults: {},
+          totalSize: 0, readyAt: Date.now(),
+        });
+        await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+      }
+    }
+    if (job.needsDeleteFollowup && !job.deleteFollowupSent) {
+      // Albums (sendMediaGroup) cannot carry an inline button, so a
+      // small follow-up carries 🗑; it deletes itself with the post.
+      const result = await this.baleSend(
+        `📢 <b>${esc(job.title)}</b>`, this.deleteButton(job));
+      await this.recordDelivery(job, "sendMessage(delete-button)", result);
+      job.deleteFollowupSent = true;
+    }
+    await this.deleteJob(job);
+    return true;
+  }
+  // Copy owner-delivered messages to extra recipients, one copyMessage
+  // per step with durable progress. Transient Bale trouble requeues
+  // the whole fan-out job (processJobStep); a permanent error for one
+  // recipient warns the owner naming it and moves to the next.
+  async fanoutStep(job) {
+    const deadline = Date.now() + 8_000;
+    for (;;) {
+      const recipient = (job.fanoutRecipients || [])[job.recipientIdx || 0];
+      if (!recipient) { await this.deleteJob(job); return true; }
+      const sourceId = (job.sourceIds || [])[job.copyIdx || 0];
+      if (sourceId === undefined) {
+        job.fanoutResults[recipient.id] = "ok";
+        job.recipientIdx = (job.recipientIdx || 0) + 1;
+        job.copyIdx = 0;
+        job.recipientAttempts = 0;
+        await this.saveJob(job);
+        continue;
+      }
+      try {
+        const result = await this.bale("copyMessage", {
+          chat_id: recipient.id,
+          from_chat_id: job.sourceChat,
+          message_id: sourceId,
+        });
+        await this.recordDelivery(null, "copyMessage(fanout)", result);
+        job.copyIdx = (job.copyIdx || 0) + 1;
+        job.recipientAttempts = 0;
+        await this.saveJob(job);
+      } catch (err) {
+        if (classifyBaleError(err) === "transient") throw err;
+        if (/message not found|message_id_invalid|chat not found/i
+            .test(String((err && err.message) || err))
+            && /message not found|message_id_invalid/i
+              .test(String((err && err.message) || err))) {
+          // Owner message was deleted before the copy: skip it
+          // silently instead of warning per recipient.
+          console.log("fanout source message gone, skipping", sourceId);
+          job.fanoutMissing = (job.fanoutMissing || 0) + 1;
+          job.copyIdx = (job.copyIdx || 0) + 1;
+          await this.saveJob(job);
+          continue;
+        }
+        job.recipientAttempts = (job.recipientAttempts || 0) + 1;
+        if (job.recipientAttempts >= BALE_PERMANENT_MAX_ATTEMPTS) {
+          job.fanoutResults[recipient.id] =
+            `error: ${String((err && err.message) || err).slice(0, 120)}`;
+          await this.warn(
+            `ارسال پست کانال «${job.title}» به گیرنده ${recipient.title || recipient.id} (${recipient.id}) ناموفق بود: ${String((err && err.message) || err).slice(0, 140)}`);
+          job.recipientIdx = (job.recipientIdx || 0) + 1;
+          job.copyIdx = 0;
+          job.recipientAttempts = 0;
+          await this.saveJob(job);
+          continue;
+        }
+        job.readyAt = Date.now() + 30_000 * job.recipientAttempts;
+        await this.saveJob(job);
+        return false;
+      }
+      if (Date.now() >= deadline) return false;
+    }
+  }
+  // channels.readHistory for delivered posts, batched over one
+  // connection. Failures retry with backoff and never affect delivery.
+  async processReadMarks() {
+    const pending = await this.get("read-pending", {});
+    const now = Date.now();
+    const due = Object.entries(pending).filter(([, v]) => (v.readyAt || 0) <= now);
+    if (!due.length) return false;
+    const channels = await this.channels();
+    const byId = new Map(channels.map((c) => [String(c.id), c]));
+    const r = await this.resolveDcAuth(null);
+    const conn = await MtConnection.open(null, {
+      auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
+    });
+    try {
+      for (const [channelId, v] of due) {
+        const ch = byId.get(channelId);
+        if (!ch) { delete pending[channelId]; continue; }
+        try {
+          await conn.call(encodeReadHistory(ch.id, ch.accessHash, v.maxId),
+            { decode: parseBool, timeoutMs: 25_000 });
+          delete pending[channelId];
+          console.log("channel marked read", channelId, "max_id", v.maxId);
+        } catch (err) {
+          v.attempts = (v.attempts || 0) + 1;
+          v.readyAt = Date.now() + Math.min(600_000, 30_000 * 2 ** Math.min(v.attempts, 5));
+          console.error("readHistory failed", channelId,
+            String((err && err.message) || err).slice(0, 120));
+          if (/FLOOD/.test(String(err.message))) break;
+        }
+      }
+    } finally {
+      conn.close();
+      await this.ctx.storage.put("read-pending", pending);
+    }
+    return true;
+  }
+  // 🗑 button under every channel post delivered to the owner.
+  // Callback carries channel+first msg id; the full list of Bale
+  // message ids for the post accumulates in DO via recordDelivery.
+  deleteButton(job) {
+    if (!job || job.kind === "fanout" || job.kind === "group-relay"
+        || !job.messages || !job.messages.length
+        || !/^\d+$/.test(String(job.channelId))) return null;
+    return { inline_keyboard: [[{
+      text: "🗑 حذف",
+      callback_data: `del:${job.channelId}:${(job.messages[0] && job.messages[0].id) || job.id}`,
+    }]] };
+  }
+  // 🗑 pressed: delete the post's Bale message(s) from the owner chat
+  // and its DB records (mapping, delivery marks, queued job/chunks,
+  // parked record). The seen-table row stays as a minimal tombstone
+  // so monitoring/sweep never re-forwards the deleted post.
+  async deleteDeliveredPost(channelId, msgId) {
+    const key = `postmsgs:${channelId}:${msgId}`;
+    const rec = await this.get(key, null);
+    const ids = (rec && rec.ids) || [];
+    const chatId = (rec && rec.chatId) || this.adminId();
+    let deleted = 0;
+    for (const id of ids) {
+      try {
+        await this.bale("deleteMessage", { chat_id: chatId, message_id: id });
+        deleted++;
+      } catch (err) {
+        console.error("deleteMessage failed", id,
+          String((err && err.message) || err).slice(0, 120));
+      }
+    }
+    const msgIds = (rec && rec.msgIds) || [Number(msgId)];
+    for (const m of msgIds) {
+      await this.ctx.storage.delete(`delivered:${channelId}:${m}`);
+      this.markSeen(channelId, m); // tombstone: never re-forward
+    }
+    await this.ctx.storage.delete(key);
+    for (const j of await this.listJobs()) {
+      if (String(j.channelId) === String(channelId)
+          && j.messages.some((m) => msgIds.includes(m.id))) {
+        await this.deleteJob(j);
+      }
+    }
+    const parked = await this.ctx.storage.list({ prefix: "parked:" });
+    for (const [k, v] of parked.entries()) {
+      if (v && String(v.channelId) === String(channelId)
+          && (v.msgIds || []).some((m) => msgIds.includes(m))) {
+        await this.ctx.storage.delete(k);
+      }
+    }
+    console.log("post deleted by button", channelId, msgId,
+      "bale messages", deleted, "/", ids.length);
+    return { deleted, total: ids.length };
+  }
+  async baleSend(text, markup, chatId) {
+    return this.bale("sendMessage", {
+      chat_id: chatId || this.adminId(), text, parse_mode: "HTML",
+      ...(markup ? { reply_markup: markup } : {}),
+    });
+  }
+  async warn(text) {
+    try {
+      const result = await this.baleSend(`⚠️ ${esc(text)}`);
+      await this.recordDelivery(null, "sendMessage(warn)", result);
+    } catch (err) {
+      console.error("bale warn failed", String((err && err.message) || err));
+    }
+  }
+
+  // ---------- two-way group relay (Bale group <-> TG group) ----------
+  // Separate Telegram BOT (TG_BOT_TOKEN); the MTProto user session is
+  // never used here. Routes/settings live in DO storage and are managed
+  // from the Bale bot. Relay jobs ride the same persistent queue.
+  async groupRoutes() { return this.get("group-routes", []); }
+  async saveGroupRoutes(routes) {
+    await this.ctx.storage.put("group-routes", routes);
+  }
+  tgBotConfigured() { return !!this.env.TG_BOT_TOKEN; }
+
+  async tgBot(method, payload, form) {
+    if (!this.tgBotConfigured()) {
+      const err = new Error(`tg ${method}: TG_BOT_TOKEN not set`);
+      err.tgMethod = method; err.tgStatus = 0;
+      throw err;
+    }
+    const url = `${TG_API}/bot${this.env.TG_BOT_TOKEN}/${method}`;
+    const init = form
+      ? { method: "POST", body: form }
+      : {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload || {}),
+        };
+    let res;
+    try {
+      res = await fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
+    } catch (cause) {
+      const err = new Error(`tg ${method}: network ${String((cause && cause.message) || cause).slice(0, 120)}`);
+      err.tgMethod = method; err.tgStatus = 0;
+      throw err;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) {
+      const retryAfter = data.parameters && data.parameters.retry_after;
+      const err = new Error(`tg ${method}: ${data.description || res.status}` +
+        (retryAfter ? ` retry after ${retryAfter}` : ""));
+      err.tgMethod = method;
+      err.tgStatus = res.status;
+      err.tgRetryAfter = retryAfter || null;
+      throw err;
+    }
+    if (/^send/.test(method)) {
+      const ids = (Array.isArray(data.result) ? data.result : [data.result])
+        .map((m) => m && m.message_id).filter((v) => v !== undefined && v !== null);
+      if (!ids.length) {
+        const err = new Error(`tg ${method}: ok but no message_id`);
+        err.tgMethod = method; err.tgStatus = res.status;
+        throw err;
+      }
+    }
+    return data.result;
+  }
+
+  // Reply threading: remember source -> copy and copy -> source so a
+  // reply on either side attaches to the counterpart message.
+  async rememberRelayLink(direction, srcChat, srcMsgId, destChat, destMsgId) {
+    if (destMsgId === undefined || destMsgId === null) return;
+    const reverse = direction === "tg2bale" ? "bale2tg" : "tg2bale";
+    await Promise.all([
+      this.ctx.storage.put(
+        `relay-link:${direction}:${srcChat}:${srcMsgId}:${destChat}`, String(destMsgId)),
+      this.ctx.storage.put(
+        `relay-link:${reverse}:${destChat}:${destMsgId}:${srcChat}`, String(srcMsgId)),
+    ]);
+  }
+  async relayReplyTarget(direction, srcChat, repliedMsgId, destChat) {
+    if (!repliedMsgId) return null;
+    const direct = await this.get(
+      `relay-link:${direction}:${srcChat}:${repliedMsgId}:${destChat}`, null);
+    if (direct) return Number(direct);
+    const reverse = direction === "tg2bale" ? "bale2tg" : "tg2bale";
+    const origin = await this.get(
+      `relay-link:${reverse}:${destChat}:${repliedMsgId}:${srcChat}`, null);
+    return origin ? Number(origin) : null;
+  }
+
+  // Enqueue one relay message (or a flushed album) as a queue job.
+  // Dedupe by direction+chat+message in the seen table: webhook/poll
+  // redelivery collapses, and a relayed copy can never re-enter.
+  async enqueueRelay(direction, route, messages, receivedAt = Date.now()) {
+    const srcChat = direction === "tg2bale" ? route.tg : route.bale;
+    const destChat = direction === "tg2bale" ? route.bale : route.tg;
+    const fresh = [];
+    for (const m of messages) {
+      const key = `relay:${direction}:${srcChat}:${m.message_id}`;
+      if (this.isSeen(key, 0)) continue;
+      this.markSeen(key, 0);
+      fresh.push(m);
+    }
+    if (!fresh.length) return null;
+    const first = fresh[0];
+    const sentAt = first.date ? first.date * 1000 : null;
+    const tpl = await this.templateSettings();
+    const body = composeRelayBody(first, direction === "tg2bale" ? "telegram" : "bale",
+      expandEntities, {
+        showSender: tpl.showSender,
+        forwardTemplate: tpl.forward,
+        captionPrefix: tpl.captionPrefix,
+      });
+    const mediaItems = fresh.map((m) => {
+      const media = pickBotMedia(m);
+      return media ? { msgId: m.message_id, ...media } : null;
+    }).filter(Boolean);
+    // Poll/location/venue/contact/dice carry no downloadable file;
+    // they are re-sent natively at the destination (fresh poll/dice).
+    const special = mediaItems.length ? null : pickBotSpecial(first);
+    const replied = fresh.find((m) => m.reply_to_message
+      && m.reply_to_message.message_id !== undefined);
+    const job = {
+      kind: "group-relay",
+      direction,
+      routeId: route.id,
+      // channelId doubles as the per-route ordering lane in tick().
+      channelId: `relay:${route.id}:${direction}`,
+      title: direction === "tg2bale" ? (route.tgTitle || "گروه تلگرام")
+        : (route.baleTitle || "گروه بله"),
+      srcChat: String(srcChat),
+      destChat: String(destChat),
+      messages: fresh.map((m) => ({ id: m.message_id })),
+      body,
+      special,
+      mediaItems,
+      replyToSrcId: replied ? replied.reply_to_message.message_id : null,
+      totalSize: mediaItems.reduce((a, f) => a + (f.size || 0), 0),
+      readyAt: Date.now(),
+      receivedAt,
+      sentAt,
+      stage: mediaItems.length ? "relay-download" : "relay-upload",
+      fileIdx: 0,
+      files: mediaItems.map((f) => ({
+        ...f, downloaded: 0, crc: 0, done: false, rowSize: ROW_NEW,
+        fileName: f.filename,
+      })),
+    };
+    const enqueued = await this.enqueue(job);
+    console.log("relay enqueued", direction, route.id,
+      fresh.map((m) => m.message_id).join(","), "media", mediaItems.length);
+    // Realtime lane: attempt delivery NOW, inside the webhook/poll
+    // invocation that received the message, instead of waiting for an
+    // alarm tick that may be queued behind monitor sweeps and channel
+    // download bursts (that queueing cost 5-14s per relay message).
+    // The persistent job already exists, so a failure here simply
+    // leaves it queued with backoff — outage behavior is unchanged.
+    // Order per route lane is preserved: if an earlier relay job for
+    // the same lane is still queued, this one waits its turn in tick.
+    const earlier = (await this.listJobs()).some((j) =>
+      j.id < enqueued.id && j.kind === "group-relay"
+      && String(j.channelId) === String(enqueued.channelId));
+    if (!earlier) await this.processRelayNow(enqueued);
+    else await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+    return enqueued;
+  }
+
+  // Drive one relay job through download+upload immediately, looping
+  // stages until it is delivered, parked, or scheduled for retry.
+  async processRelayNow(job) {
+    for (let i = 0; i < 6; i++) {
+      const cur = await this.get(`job:${job.id}`, null);
+      if (!cur) return true; // delivered or parked
+      if ((cur.readyAt || 0) > Date.now()) break; // retry scheduled
+      if (cur.direction === "tg2bale" && cur.stage === "relay-upload"
+          && (await this.get("bale-down-until", 0)) > Date.now()) break;
+      await this.processJobStep(cur);
+    }
+    const left = await this.get(`job:${job.id}`, null);
+    if (left) await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+    return !left;
+  }
+
+  // Album items arrive as separate updates; buffer briefly, then one
+  // job carries the whole group. Tick flushes due albums.
+  async withAlbumLock(key, fn) {
+    const prev = this.albumLocks.get(key) || Promise.resolve();
+    let release;
+    const cur = new Promise((r) => { release = r; });
+    this.albumLocks.set(key, prev.then(() => cur));
+    await prev;
+    try { return await fn(); }
+    finally {
+      release();
+      if (this.albumLocks.get(key) === cur) this.albumLocks.delete(key);
+    }
+  }
+  async bufferRelayAlbum(direction, route, message) {
+    const srcChat = direction === "tg2bale" ? route.tg : route.bale;
+    const key = `relay-album:${direction}:${srcChat}:${message.media_group_id}`;
+    // Album items arrive as concurrent webhook invocations; the
+    // get-push-put must be serialized or items overwrite each other.
+    await this.withAlbumLock(key, async () => {
+      const stored = await this.get(key, null);
+      const items = stored && Array.isArray(stored.items) ? stored.items : [];
+      if (!items.some((m) => m.message_id === message.message_id)) items.push(message);
+      await this.ctx.storage.put(key, {
+        direction, routeId: route.id, items,
+        readyAt: Date.now() + RELAY_ALBUM_DELAY_MS,
+      });
+    });
+    await this.ctx.storage.setAlarm(Date.now() + RELAY_ALBUM_DELAY_MS + 100)
+      .catch(() => {});
+    // Flush inline after the grouping window instead of waiting for a
+    // tick that may be busy with monitor/download work. Concurrent
+    // album-item invocations race here; flushRelayAlbums deletes the
+    // buffer key before enqueueing, so exactly one of them wins.
+    await new Promise((r) => setTimeout(r, RELAY_ALBUM_DELAY_MS + 50));
+    await this.flushRelayAlbums().catch((err) =>
+      console.error("relay album flush failed", String((err && err.message) || err)));
+  }
+  async flushRelayAlbums() {
+    const map = await this.ctx.storage.list({ prefix: "relay-album:" });
+    const now = Date.now();
+    let flushed = false;
+    for (const [key, initial] of map.entries()) {
+      if (!initial || (initial.readyAt || 0) > now) continue;
+      // Claim under the album lock and re-check readiness: a late item
+      // may have extended readyAt after the list snapshot.
+      const stored = await this.withAlbumLock(key, async () => {
+        const cur = await this.get(key, null);
+        if (!cur || (cur.readyAt || 0) > Date.now()) return null;
+        await this.ctx.storage.delete(key);
+        return cur;
+      });
+      if (!stored) continue;
+      const routes = await this.groupRoutes();
+      const route = routes.find((r) => r.id === stored.routeId);
+      if (!route || !route.enabled) continue;
+      const items = [...stored.items].sort((a, b) => a.message_id - b.message_id);
+      await this.enqueueRelay(stored.direction, route, items);
+      flushed = true;
+    }
+    return flushed;
+  }
+
+  async downloadBotFile(direction, file) {
+    // tg2bale: download via TG bot (20MB getFile cap).
+    // bale2tg: download via Bale bot.
+    const isTg = direction === "tg2bale";
+    const api = isTg ? TG_API : BALE_API;
+    const token = isTg ? this.env.TG_BOT_TOKEN : this.env.BALE_BOT_TOKEN;
+    const infoRes = await fetch(
+      `${api}/bot${token}/getFile?file_id=${encodeURIComponent(file.fileId)}`,
+      { signal: AbortSignal.timeout(30_000) });
+    const info = await infoRes.json().catch(() => ({}));
+    if (!info.ok) {
+      const err = new Error(`${isTg ? "tg" : "bale"} getFile: ${info.description || infoRes.status}`);
+      if (isTg) { err.tgMethod = "getFile"; err.tgStatus = infoRes.status; }
+      else { err.baleMethod = "getFile"; err.baleStatus = infoRes.status; }
+      throw err;
+    }
+    const path = info.result && info.result.file_path;
+    if (!path) throw new Error("getFile returned no file_path");
+    const res = await fetch(`${api}/file/bot${token}/${path}`,
+      { signal: AbortSignal.timeout(120_000) });
+    if (!res.ok) {
+      const err = new Error(`bot file download: ${res.status}`);
+      if (isTg) { err.tgMethod = "download"; err.tgStatus = res.status; }
+      else { err.baleMethod = "download"; err.baleStatus = res.status; }
+      throw err;
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async relayDownloadStep(job) {
+    // Album files download in parallel (bounded): sequential getFile+
+    // download per file was pure added latency. Chunks are still stored
+    // durably before upload, so a crash resumes from the queue.
+    const pending = job.files.map((file, idx) => ({ file, idx }))
+      .filter(({ file }) => !file.done);
+    const fetchOne = async ({ file, idx }) => {
+      if (isTooBigForBotApi(file.size, job.direction)) {
+        file.tooBig = true; file.done = true; return;
+      }
+      const data = await this.downloadBotFile(job.direction, file);
+      if (isTooBigForBotApi(data.length, job.direction)
+          && job.direction === "bale2tg") {
+        file.tooBig = true;
+      } else {
+        this.storeChunk(job, idx, 0, data);
+        file.size = data.length;
+        file.downloaded = data.length;
+      }
+      file.done = true;
+    };
+    for (let i = 0; i < pending.length; i += 4) {
+      await Promise.all(pending.slice(i, i + 4).map(fetchOne));
+      await this.saveJob(job);
+    }
+    job.stage = "relay-upload";
+    job.fileIdx = 0;
+    await this.saveJob(job);
+  }
+
+  async relaySendText(job, text, replyTo) {
+    const payload = {
+      chat_id: job.destChat, text: text.slice(0, 4096),
+      parse_mode: "HTML", disable_web_page_preview: true,
+      ...(replyTo ? { reply_to_message_id: replyTo } : {}),
+    };
+    try {
+      return job.direction === "tg2bale"
+        ? await this.bale("sendMessage", payload)
+        : await this.tgBot("sendMessage", payload);
+    } catch (err) {
+      if (!replyTo) throw err;
+      // Quoted message may be gone; losing the anchor beats losing
+      // the message (original relay behavior).
+      console.error("relay reply anchor rejected, retrying without",
+        String((err && err.message) || err).slice(0, 120));
+      const { reply_to_message_id, ...plain } = payload;
+      return job.direction === "tg2bale"
+        ? this.bale("sendMessage", plain)
+        : this.tgBot("sendMessage", plain);
+    }
+  }
+
+  async relayUploadStep(job) {
+    const destIsBale = job.direction === "tg2bale";
+    const send = (method, payload, form) => destIsBale
+      ? this.bale(method, payload, form) : this.tgBot(method, payload, form);
+    const replyTo = await this.relayReplyTarget(
+      job.direction, job.srcChat, job.replyToSrcId, job.destChat);
+    const files = (job.files || []).filter((f) => !f.tooBig);
+    const tooBig = (job.files || []).filter((f) => f.tooBig);
+    const sentIds = [];
+    let caption = job.body ? job.body.slice(0, 1024) : null;
+    if (destIsBale && files.some((f) => f.kind === "video_note")) {
+      caption = [caption, "🎥 ویدیومسیج"].filter(Boolean).join("\n\n").slice(0, 1024);
+    }
+
+    if (tooBig.length && !job.tooBigNoted) {
+      const names = tooBig.map((f) => f.filename || "فایل").join("، ");
+      const limit = destIsBale ? "20MB" : "50MB";
+      await this.relaySendText(job,
+        `${job.body ? `${job.body}\n\n` : ""}⚠️ فایل «${esc(names)}» از سقف ${limit} ربات بزرگ‌تر است و منتقل نشد.`,
+        replyTo);
+      await this.warn(
+        `رله گروه: فایل ${names} از سقف ربات بزرگ‌تر بود و منتقل نشد.`);
+      job.tooBigNoted = true;
+      await this.saveJob(job);
+    }
+
+    if (!files.length && job.special && !job.specialSent) {
+      // Attribution first (sender line etc.), then the native special
+      // message. A permanent API rejection falls back to readable
+      // text so the post is never silently dropped; transient trouble
+      // rethrows and the queue retries.
+      if (job.body) {
+        const note = await this.relaySendText(job, job.body, replyTo);
+        if (note && note.message_id !== undefined) sentIds.push(note.message_id);
+        job.body = null;
+        await this.saveJob(job);
+      }
+      const sp = specialPayload(job.special, destIsBale);
+      const method = sp ? sp.method : "sendMessage";
+      const payload = sp ? sp.payload
+        : { text: esc(specialFallbackText(job.special) || "پیام ویژه") };
+      try {
+        const result = await send(method, {
+          chat_id: job.destChat, ...payload,
+          ...(replyTo ? { reply_to_message_id: replyTo } : {}),
+        });
+        if (result && result.message_id !== undefined) {
+          sentIds.push(result.message_id);
+        }
+      } catch (err) {
+        const cls = destIsBale ? classifyBaleError(err) : classifyTgError(err);
+        if (cls === "transient") throw err;
+        console.error("relay special rejected, text fallback", method,
+          String((err && err.message) || err).slice(0, 140));
+        const result = await this.relaySendText(
+          job, esc(specialFallbackText(job.special)), replyTo);
+        if (result && result.message_id !== undefined) {
+          sentIds.push(result.message_id);
+        }
+      }
+      job.specialSent = true;
+      await this.saveJob(job);
+    } else if (!files.length) {
+      if (job.body && !tooBig.length) {
+        const result = await this.relaySendText(job, job.body, replyTo);
+        sentIds.push(result.message_id);
+      }
+    } else if (files.length > 1
+        && files.every((f) => f.kind === "photo" || f.kind === "video")) {
+      // Album as one media group (max 10 per group).
+      for (let start = 0; start < files.length; start += 10) {
+        const slice = files.slice(start, start + 10);
+        const form = new FormData();
+        form.append("chat_id", job.destChat);
+        const media = slice.map((f, i) => {
+          const idx = job.files.indexOf(f);
+          const data = this.readRange(job, idx, 0, f.size);
+          form.append(`file${i}`,
+            new Blob([data], { type: f.mime || "application/octet-stream" }), f.filename);
+          return {
+            type: f.kind, media: `attach://file${i}`,
+            ...(start === 0 && i === 0 && caption
+              ? { caption, parse_mode: "HTML" } : {}),
+          };
+        });
+        form.append("media", JSON.stringify(media));
+        if (start === 0 && replyTo) form.append("reply_to_message_id", String(replyTo));
+        let result;
+        try {
+          result = await send("sendMediaGroup", null, form);
+        } catch (err) {
+          if (!(start === 0 && replyTo)) throw err;
+          const retry = new FormData();
+          retry.append("chat_id", job.destChat);
+          retry.append("media", JSON.stringify(media));
+          slice.forEach((f, i) => {
+            const idx = job.files.indexOf(f);
+            retry.append(`file${i}`, new Blob(
+              [this.readRange(job, idx, 0, f.size)],
+              { type: f.mime || "application/octet-stream" }), f.filename);
+          });
+          result = await send("sendMediaGroup", null, retry);
+        }
+        for (const m of (Array.isArray(result) ? result : [result])) {
+          if (m && m.message_id !== undefined) sentIds.push(m.message_id);
+        }
+      }
+    } else {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const idx = job.files.indexOf(file);
+        const data = this.readRange(job, idx, 0, file.size);
+        // Voice stays voice both ways; a Telegram video note has no
+        // Bale equivalent, so to Bale it goes as a round sendVideo
+        // (width/height/duration preserved), to Telegram as a real
+        // sendVideoNote. Sticker fallbacks live in relaySendAttempts.
+        const attempts = relaySendAttempts(file, destIsBale);
+        // Bale permission_denied on a document: retry same bytes with
+        // neutral names (.bin, then .txt) before giving up.
+        if (destIsBale && attempts.some(([m]) => m === "sendDocument")) {
+          attempts.push(
+            ["sendDocument", "document", `file_${file.msgId || i}.bin`,
+              "application/octet-stream"],
+            ["sendDocument", "document", `file_${file.msgId || i}.txt`,
+              "text/plain"]);
+        }
+        let result = null, lastErr = null;
+        for (const [method, field, nameOverride, mimeOverride] of attempts) {
+          const form = new FormData();
+          form.append("chat_id", job.destChat);
+          if (i === 0 && caption && method !== "sendSticker") {
+            form.append("caption", caption);
+            form.append("parse_mode", "HTML");
+          }
+          if (method === "sendSticker" && file.emoji) form.append("emoji", file.emoji);
+          if (file.duration && (method === "sendVideo" || method === "sendAudio"
+              || method === "sendVoice" || method === "sendVideoNote")) {
+            form.append(method === "sendVideoNote" ? "length" : "duration",
+              String(Math.round(file.duration)));
+          }
+          if (method === "sendVideo") {
+            if (file.width) form.append("width", String(file.width));
+            if (file.height) form.append("height", String(file.height));
+            form.append("supports_streaming", "true");
+          }
+          if (method === "sendAudio") {
+            if (file.title) form.append("title", file.title);
+            if (file.performer) form.append("performer", file.performer);
+          }
+          if (i === 0 && replyTo) form.append("reply_to_message_id", String(replyTo));
+          form.append(field,
+            new Blob([data], { type: mimeOverride || file.mime || "application/octet-stream" }),
+            nameOverride || file.filename);
+          try {
+            result = await send(method, null, form);
+            break;
+          } catch (err) {
+            lastErr = err;
+            console.error("relay media attempt failed", method,
+              String((err && err.message) || err).slice(0, 140));
+            // Transient destination trouble must retry the SAME method
+            // from the queue, not downgrade voice->document etc.
+            const cls = destIsBale ? classifyBaleError(err) : classifyTgError(err);
+            if (cls === "transient") throw err;
+          }
+        }
+        if (!result) throw lastErr;
+        if (result.message_id !== undefined) sentIds.push(result.message_id);
+        // Sticker carries no caption: attribution follows as text.
+        if (i === 0 && caption && file.sticker) {
+          const note = await this.relaySendText(job, caption, null);
+          if (note && note.message_id !== undefined) sentIds.push(note.message_id);
+        }
+      }
+    }
+
+    await Promise.all(job.messages.flatMap((src) => sentIds.map((destId) =>
+      this.rememberRelayLink(
+        job.direction, job.srcChat, src.id, job.destChat, destId))));
+    const deliveredAt = Date.now();
+    const latencyMs = job.receivedAt ? deliveredAt - job.receivedAt : null;
+    await this.ctx.storage.put("last-relay-delivery", {
+      at: deliveredAt, direction: job.direction, routeId: job.routeId,
+      messageIds: sentIds, receivedAt: job.receivedAt || null, latencyMs,
+      ageMs: job.sentAt ? deliveredAt - job.sentAt : null,
+    });
+    console.log("relay delivered", job.direction, job.routeId,
+      "message_ids", sentIds.join(","), "latencyMs", latencyMs);
+    await this.deleteJob(job);
+    return true;
+  }
+
+  // Route commands from inside a Bale group (admin only, silent else).
+  async handleBaleGroupCommand(command, message) {
+    const chatId = String(message.chat.id);
+    const reply = (text) => this.bale("sendMessage", { chat_id: chatId, text });
+    const parts = String(message.text || "").trim().split(/\s+/);
+    const routes = await this.groupRoutes();
+    if (command === "/id") {
+      await reply(idReplyText("بله", message.chat, message.from));
+      return;
+    }
+    if (command === "/link") {
+      const target = parts[1];
+      if (!target || !/^-?\d+$/.test(target)) {
+        await reply("شناسه‌ی گروه تلگرام را بفرست:\n/link -1001234567890\n\nشناسه را از همان گروه تلگرام با دستور /id بگیر.");
+        return;
+      }
+      const { routes: next, route, existed } = pairRoute(routes, target, chatId, {
+        baleTitle: message.chat.title || null,
+      });
+      await this.saveGroupRoutes(next);
+      await reply(`${existed ? "مسیر این گروه به‌روزرسانی شد" : "مسیر ساخته شد"} و روشن است.\n\n${routeLabel(route)}`);
+      return;
+    }
+    const route = findRouteByBale(routes, chatId);
+    if (!route) {
+      await reply("این گروه هنوز مسیری ندارد. با /link و شناسه‌ی گروه تلگرام بساز.");
+      return;
+    }
+    if (command === "/on" || command === "/off") {
+      route.enabled = command === "/on";
+      await this.saveGroupRoutes(routes);
+      await reply(`${route.enabled ? "رله روشن شد." : "رله خاموش شد."}\n\n${routeLabel(route)}`);
+    } else if (command === "/unlink") {
+      await this.saveGroupRoutes(routes.filter((r) => r.id !== route.id));
+      await reply("مسیر این گروه حذف شد.");
+    }
+  }
+
+  // Telegram bot updates: group relay + admin /id and route commands.
+  // Every update outcome is recorded (metadata only, no content) so a
+  // silent bot is diagnosable from /status instead of guesswork.
+  async handleTgBotUpdate(update) {
+    const msg = update.message || update.channel_post;
+    const diag = {
+      at: new Date().toISOString(),
+      updateId: typeof update.update_id === "number" ? update.update_id : null,
+      kind: update.message ? "message"
+        : update.channel_post ? "channel_post"
+        : update.my_chat_member ? "my_chat_member" : "other",
+      chatType: (msg && msg.chat && msg.chat.type) || null,
+      chatId: (msg && msg.chat && String(msg.chat.id)) || null,
+      fromId: (msg && msg.from && String(msg.from.id)) || null,
+      command: msg ? commandOf(msg) : null,
+      outcome: null,
+    };
+    try {
+      // Atomic claim before any reply/side effect (webhook retries
+      // and concurrent copies collapse to exactly one handling).
+      if (!(await this.claimUpdate("tg", update.update_id))) {
+        diag.outcome = "ignored:duplicate";
+        return { ok: true, ignored: "duplicate" };
+      }
+      const result = await this.handleTgBotUpdateInner(update);
+      diag.outcome = result.handled ? `handled:${result.handled}`
+        : `ignored:${result.ignored || "unknown"}`;
+      return result;
+    } catch (err) {
+      diag.outcome = `error:${String((err && err.message) || err).slice(0, 160)}`;
+      throw err;
+    } finally {
+      console.log("tg update", diag.kind, diag.command || "-",
+        diag.chatType || "-", diag.outcome);
+      await this.ctx.storage.put("last-tg-update", diag).catch(() => {});
+    }
+  }
+
+  async handleTgBotUpdateInner(update) {
+    const msg = update.message || update.channel_post;
+    if (!msg || !msg.chat) return { ok: true, ignored: "no-message" };
+    const chat = msg.chat;
+    const fromId = msg.from && String(msg.from.id);
+    const isAdmin = !!fromId && this.tgAdminIds().has(fromId);
+    // Anonymous group admins post as GroupAnonymousBot (1087968824)
+    // with sender_chat = the group itself. They may ask /id and
+    // /start (read-only info), but route changes still need the
+    // real admin account.
+    const isAnonymousAdmin = fromId === "1087968824"
+      && msg.sender_chat && String(msg.sender_chat.id) === String(chat.id);
+    const command = commandOf(msg);
+    if (command === "/id") {
+      // Open to everyone: chat id + own user id/username only.
+      if (!isAnonymousAdmin
+          && this.idRateLimited("tg", chat.id, fromId || "anon")) {
+        return { ok: true, ignored: "id-rate-limited" };
+      }
+      await this.tgBot("sendMessage", {
+        chat_id: chat.id,
+        text: idReplyText("تلگرام", chat, isAnonymousAdmin ? null : msg.from),
+        disable_web_page_preview: true,
+      });
+      return { ok: true, handled: "id" };
+    }
+    if (command === "/start" || command === "/help") {
+      if (!isAdmin && !isAnonymousAdmin) {
+        return { ok: true, ignored: "non-admin" };
+      }
+      const text = "🤖 ربات رله گروه‌ها فعال است.\n"
+        + `شناسه‌ی این چت: ${chat.id}\n`
+        + "تنظیمات مسیرها در ربات بله انجام می‌شود؛ "
+        + "برای وصل‌کردن این گروه، همین شناسه را در ربات بله وارد کن.\n"
+        + "لینک یک پست تلگرام را هم در چت خصوصی بفرستی، به بله منتقلش می‌کنم.";
+      await this.tgBot("sendMessage", {
+        chat_id: chat.id, text, disable_web_page_preview: true,
+      });
+      return { ok: true, handled: command.slice(1) };
+    }
+    if (chat.type === "private") {
+      if (!isAdmin) return { ok: true, ignored: "non-admin" };
+      const link = parseTelegramPostLink(msg.text || "");
+      if (link) {
+        if (msg.message_id !== undefined && !this.claimOnce(
+          `linkmsg:tg:${chat.id}:${msg.message_id}`)) {
+          return { ok: true, ignored: "duplicate-link" };
+        }
+        await this.tgBot("sendMessage", {
+          chat_id: chat.id, text: "⏳ در حال انتقال پست به بله…",
+          disable_web_page_preview: true,
+        }).catch(() => {});
+        const result = await this.fetchPostByLink(link);
+        await this.tgBot("sendMessage", {
+          chat_id: chat.id,
+          text: result.ok
+            ? "✅ پست در صف انتقال به بله قرار گرفت."
+            : `⚠️ ${result.error}`,
+          disable_web_page_preview: true,
+        }).catch(() => {});
+        return { ok: true, handled: "post-link" };
+      }
+      await this.tgBot("sendMessage", {
+        chat_id: chat.id,
+        text: "🤖 ربات رله گروه‌ها فعال است.\nتنظیمات مسیرها در ربات بله انجام می‌شود.\nبرای گرفتن شناسه گروه، در همان گروه /id بفرست.\nلینک پست تلگرام بفرستی، به بله منتقلش می‌کنم.",
+        disable_web_page_preview: true,
+      });
+      return { ok: true, handled: "private" };
+    }
+    if (!isGroupChat(chat)) return { ok: true, ignored: "chat-type" };
+    if (ROUTE_COMMANDS.includes(command)) {
+      // Owner accounts or this group's own admins may manage its route.
+      if (isAnonymousAdmin
+          || !(await this.isTgGroupAdmin(chat.id, fromId))) {
+        return { ok: true, ignored: "non-admin" };
+      }
+      await this.handleTgGroupCommand(command, msg);
+      return { ok: true, handled: command };
+    }
+    if (command || isBotAuthored(msg)) return { ok: true, ignored: "command-or-bot" };
+    const routes = await this.groupRoutes();
+    const route = findRouteByTg(routes, chat.id);
+    if (!route || !route.enabled) return { ok: true, ignored: "no-route" };
+    if (!route.tgTitle && chat.title) {
+      route.tgTitle = chat.title;
+      await this.saveGroupRoutes(routes);
+    }
+    if (msg.media_group_id) await this.bufferRelayAlbum("tg2bale", route, msg);
+    else await this.enqueueRelay("tg2bale", route, [msg]);
+    return { ok: true, handled: "relay" };
+  }
+
+  async handleTgGroupCommand(command, message) {
+    const chatId = String(message.chat.id);
+    const reply = (text) => this.tgBot("sendMessage", {
+      chat_id: chatId, text, disable_web_page_preview: true,
+    });
+    const parts = String(message.text || "").trim().split(/\s+/);
+    const routes = await this.groupRoutes();
+    if (command === "/link") {
+      const target = parts[1];
+      if (!target || !/^-?\d+$/.test(target)) {
+        await reply("شناسه‌ی گروه بله را بفرست:\n/link -1001234567890\n\nشناسه را از گروه بله با دستور /id بگیر.");
+        return;
+      }
+      const { routes: next, route, existed } = pairRoute(routes, chatId, target, {
+        tgTitle: message.chat.title || null,
+      });
+      await this.saveGroupRoutes(next);
+      await reply(`${existed ? "مسیر این گروه به‌روزرسانی شد" : "مسیر ساخته شد"} و روشن است.\n\n${routeLabel(route)}`);
+      return;
+    }
+    const route = findRouteByTg(routes, chatId);
+    if (!route) {
+      await reply("این گروه هنوز مسیری ندارد. با /link و شناسه‌ی گروه بله بساز.");
+      return;
+    }
+    if (command === "/on" || command === "/off") {
+      route.enabled = command === "/on";
+      await this.saveGroupRoutes(routes);
+      await reply(`${route.enabled ? "رله روشن شد." : "رله خاموش شد."}\n\n${routeLabel(route)}`);
+    } else if (command === "/unlink") {
+      await this.saveGroupRoutes(routes.filter((r) => r.id !== route.id));
+      await reply("مسیر این گروه حذف شد.");
+    }
+  }
+
+  async tgBotInfo() {
+    if (!this.tgBotConfigured()) return { configured: false };
+    const me = await this.tgBot("getMe", {});
+    const info = await this.tgBot("getWebhookInfo", {});
+    let url = null;
+    try {
+      const u = new URL(info && info.url);
+      url = `${u.protocol}//${u.host}${u.pathname.replace(/\/[0-9a-f]{16,}$/i, "/<hash>")}`;
+    } catch { url = info && info.url ? "<unparsable>" : null; }
+    return {
+      configured: true,
+      username: me && me.username,
+      canJoinGroups: !!(me && me.can_join_groups),
+      canReadAllGroupMessages: !!(me && me.can_read_all_group_messages),
+      webhook: {
+        url,
+        pendingUpdateCount: (info && info.pending_update_count) ?? null,
+        lastErrorDate: (info && info.last_error_date)
+          ? new Date(info.last_error_date * 1000).toISOString() : null,
+        lastErrorMessage: (info && info.last_error_message) || null,
+      },
+    };
+  }
+  async tgBotSetup(baseUrl) {
+    if (!this.tgBotConfigured()) return { configured: false };
+    const hash = (await sha256Hex(this.env.TG_BOT_TOKEN)).slice(0, 32);
+    const base = String(this.env.WORKER_BASE_URL || baseUrl || "")
+      .replace(/\/$/, "");
+    if (!base) return { configured: true, error: "base url unknown" };
+    const url = `${base}/tg/${hash}`;
+    const result = await this.tgBot("setWebhook", {
+      url,
+      allowed_updates: ["message", "channel_post", "my_chat_member"],
+      drop_pending_updates: true,
+    });
+    return { configured: true, setWebhook: result, ...(await this.tgBotInfo()) };
+  }
+
+  // ---------- MTProto RPC with per-DC auth ----------
+  // Resolve auth for a DC (creating/importing authorization for media DCs
+  // once, cached in DO). Returns everything needed to open connections.
+  async resolveDcAuth(dcId = null) {
+    const apiId = Number(this.env.TG_API_ID);
+    const home = parseSession(this.env.MT_SESSION);
+    const target = dcId || home.dcId;
+    if (target === home.dcId) {
+      const s = await this.mt();
+      return {
+        apiId, target, auth: home, serverSalt: s.serverSalt,
+        initialized: !!s.initialized,
+        persist: async (serverSalt) => {
+          const cur = await this.mt();
+          await this.ctx.storage.put("mtproto-state", {
+            ...cur, initialized: true, serverSalt, dc: home.dcId,
+          });
+        },
+      };
+    }
+    const all = await this.get("dc-auth", {});
+    let entry = all[target];
+    if (!entry) {
+      const { authKey, serverSalt } = await createAuthKey(target);
+      entry = { authKey: b64(authKey), serverSalt, initialized: false, authorized: false };
+      all[target] = entry;
+      await this.ctx.storage.put("dc-auth", all);
+    }
+    const auth = { dcId: target, authKey: unb64(entry.authKey) };
+    console.log("dc auth resolve", target, "authorized", !!entry.authorized);
+    if (!entry.authorized) {
+      const exported = await this.rpc(encodeExportAuthorization(target), {
+        decode: parseExportedAuthorization,
+      });
+      const importBody = wrapInitConnection(
+        encodeImportAuthorization(exported.id, unb64(exported.bytes)), apiId);
+      const imported = await invoke(null, importBody, {
+        auth, serverSalt: entry.serverSalt, timeoutMs: 25_000, decode: () => ({ ok: true }),
+      });
+      console.log("dc auth imported", target);
+      entry.authorized = true;
+      entry.initialized = true;
+      entry.serverSalt = imported.serverSalt;
+      all[target] = entry;
+      await this.ctx.storage.put("dc-auth", all);
+    }
+    return {
+      apiId, target, auth, serverSalt: entry.serverSalt,
+      initialized: !!entry.initialized,
+      persist: async (serverSalt) => {
+        const cur = await this.get("dc-auth", {});
+        if (cur[target]) {
+          cur[target].initialized = true;
+          cur[target].serverSalt = serverSalt;
+          await this.ctx.storage.put("dc-auth", cur);
+        }
+      },
+    };
+  }
+
+  // Transport error -404 = auth key not found on that DC: the cached
+  // cross-DC entry is stale/invalid (e.g. saved before import finished
+  // or revoked server-side). Drop it so resolveDcAuth recreates the
+  // key and re-imports authorization on the next attempt. Home DC is
+  // never invalidated here (that would be the user session itself).
+  async invalidateDcAuth(dcId) {
+    const home = parseSession(this.env.MT_SESSION);
+    if (!dcId || dcId === home.dcId) return false;
+    this.closeDownloadPool();
+    const all = await this.get("dc-auth", {});
+    console.log("dc auth invalidate check", dcId, "keys", Object.keys(all).join(","));
+    if (!all[dcId]) return false;
+    delete all[dcId];
+    await this.ctx.storage.put("dc-auth", all);
+    console.log("dc auth invalidated", dcId);
+    return true;
+  }
+
+  async rpc(body, { dcId = null, decode = null } = {}) {
+    const r = await this.resolveDcAuth(dcId);
+    const wrapped = r.initialized ? body : wrapInitConnection(body, r.apiId);
+    const result = await invoke(null, wrapped, {
+      auth: r.auth, serverSalt: r.serverSalt, timeoutMs: 25_000, decode,
+    });
+    await r.persist(result.serverSalt);
+    return result.value;
+  }
+
+  // Pool of reusable MTProto connections for parallel chunk download.
+  // Kept on the DO instance across alarm ticks; dead connections are
+  // replaced individually. Opening is parallel, so pool warm-up costs
+  // one connection setup (~0.5s), not eight.
+  async downloadPool(dcId) {
+    const target = dcId || parseSession(this.env.MT_SESSION).dcId;
+    if (this.dlPool && this.dlPool.dcId !== target) this.closeDownloadPool();
+    if (!this.dlPool) {
+      const r = await this.resolveDcAuth(target);
+      const conns = await Promise.all(Array.from({ length: DOWNLOAD_PARALLEL }, () =>
+        MtConnection.open(null, {
+          auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
+        })));
+      this.dlPool = { dcId: target, conns, persist: r.persist };
+      return this.dlPool;
+    }
+    const pool = this.dlPool;
+    for (let i = 0; i < pool.conns.length; i++) {
+      if (pool.conns[i].closed) {
+        const r = await this.resolveDcAuth(target);
+        pool.persist = r.persist;
+        pool.conns[i] = await MtConnection.open(null, {
+          auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
+        });
+      }
+    }
+    return pool;
+  }
+  closeDownloadPool() {
+    if (!this.dlPool) return;
+    const pool = this.dlPool;
+    this.dlPool = null;
+    const alive = pool.conns.find((c) => !c.closed) || pool.conns[0];
+    if (alive && pool.persist) pool.persist(alive.serverSalt).catch(() => {});
+    for (const c of pool.conns) c.close();
+  }
+
+  // ---------- queue ----------
+  async enqueue(job) {
+    const seq = (await this.get("job-seq", 0)) + 1;
+    await this.ctx.storage.put("job-seq", seq);
+    job.id = String(seq).padStart(10, "0");
+    job.attempts = 0;
+    job.stage = job.stage || "prepare";
+    job.readyAt = job.readyAt || Date.now();
+    await this.ctx.storage.put(`job:${job.id}`, job);
+    return job;
+  }
+  async listJobs() {
+    const map = await this.ctx.storage.list({ prefix: "job:" });
+    return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+  async saveJob(job) { await this.ctx.storage.put(`job:${job.id}`, job); }
+  async deleteJob(job) {
+    this.sql.exec("DELETE FROM chunks WHERE job = ?", job.id);
+    await this.ctx.storage.delete(`job:${job.id}`);
+    if (job.albumKey) await this.ctx.storage.delete(job.albumKey);
+  }
+
+  sqlOne(query, ...args) {
+    // DO SQL cursor one() throws when there are no rows; a missing row is
+    // the normal case here (unseen post, unwritten chunk), not an error.
+    for (const row of this.sql.exec(query, ...args)) return row;
+    return null;
+  }
+
+  isSeen(channelId, msgId) {
+    return !!this.sqlOne("SELECT k FROM seen WHERE k = ?", `${channelId}:${msgId}`);
+  }
+  markSeen(channelId, msgId) {
+    this.sql.exec("INSERT OR IGNORE INTO seen (k, ts) VALUES (?, ?)",
+      `${channelId}:${msgId}`, Date.now());
+  }
+  seenCheck(channelId, msgId) {
+    if (this.isSeen(channelId, msgId)) return true;
+    this.markSeen(channelId, msgId);
+    return false;
+  }
+  // Atomic claim: insert-or-ignore in DO SQLite, decided by
+  // rowsWritten, with no await between check and insert. Webhook and
+  // getUpdates polling deliver the same Bale update concurrently;
+  // the old read-last-id / handle / write-last-id sequence let both
+  // copies through (duplicate /help replies, duplicate manual-link
+  // jobs). Exactly one caller wins the claim, the rest are no-ops.
+  claimOnce(key) {
+    const cur = this.sql.exec(
+      "INSERT OR IGNORE INTO seen (k, ts) VALUES (?, ?)", key, Date.now());
+    return (cur.rowsWritten || 0) > 0;
+  }
+  async claimUpdate(platform, updateId) {
+    if (typeof updateId !== "number") return true;
+    // Floor = highest id handled before claim-based dedupe existed;
+    // anything at/below it was already processed by the old scheme.
+    let floor = await this.get(`upd-floor:${platform}`, null);
+    if (floor === null) {
+      floor = await this.get(platform === "bale"
+        ? "bale-last-update-id" : "tg-bot-last-update-id", 0);
+      await this.ctx.storage.put(`upd-floor:${platform}`, floor);
+    }
+    if (updateId <= floor) return false;
+    return this.claimOnce(`upd:${platform}:${updateId}`);
+  }
+
+  async acceptMessages(messages) {
+    const baselineSec = this.monitoringBaselineSec(await this.settings());
+    const channels = await this.channels();
+    const byId = new Map(channels.map((c) => [String(c.id), c]));
+    const queued = new Set((await this.listJobs()).flatMap((j) =>
+      j.messages.map((m) => `${j.channelId}:${m.id}`)));
+    let changed = false;
+    const groups = new Map();
+    // Burst guarantee: process each channel's posts oldest-first, so a
+    // back-to-back burst enqueues (and therefore sends) in post order
+    // regardless of the order the difference returned them in.
+    const ordered = [...messages].sort((a, b) =>
+      String(a.peerId).localeCompare(String(b.peerId)) || a.id - b.id);
+    for (const msg of ordered) {
+      if (msg.peerKind !== "channel" && msg.peerKind !== "chat") continue;
+      const ch = byId.get(String(msg.peerId));
+      if (!ch || !ch.locked) continue;
+      if (msg.peerKind === "chat" && ch.kind !== "chat") continue;
+      if (msg.pts) {
+        if (ch.pts && msg.pts - ch.pts > (msg.ptsCount || 1)
+            && !(baselineSec && msg.date && msg.date < baselineSec)) {
+          const pending = await this.get("pending-channel-diff", []);
+          if (!pending.some((p) => p.channelId === ch.id)) {
+            pending.push({ channelId: ch.id, pts: ch.pts });
+            await this.ctx.storage.put("pending-channel-diff", pending);
+          }
+        }
+        if (!ch.pts || msg.pts > ch.pts) { ch.pts = msg.pts; changed = true; }
+      }
+      // Seen is marked only after the job is durably enqueued below,
+      // so a failure here retries instead of losing the post.
+      if (this.isSeen(ch.id, msg.id)) continue;
+      if (queued.has(`${ch.id}:${msg.id}`)) continue;
+      // Published before the resume baseline (i.e. while monitoring
+      // was off): never transfer. Mark seen + advance the accepted
+      // watermark so sweep/history recovery does not revisit it.
+      if (baselineSec && msg.date && msg.date < baselineSec) {
+        this.markSeen(ch.id, msg.id);
+        if (msg.id > (ch.lastAcceptedId || 0)) {
+          ch.lastAcceptedId = msg.id;
+          changed = true;
+        }
+        continue;
+      }
+      if (await this.get(`delivered:${ch.id}:${msg.id}`, null)) continue;
+      const key = msg.groupedId ? `album:${ch.id}:${msg.groupedId}` : `single:${ch.id}:${msg.id}`;
+      if (!groups.has(key)) groups.set(key, { ch, messages: [], groupedId: msg.groupedId });
+      groups.get(key).messages.push(msg);
+    }
+    if (changed) await this.ctx.storage.put("channels", channels);
+    for (const [key, group] of groups) {
+      group.messages.sort((a, b) => a.id - b.id);
+      if (group.groupedId) {
+        const existingId = await this.get(key, null);
+        if (existingId) {
+          const job = await this.get(`job:${existingId}`, null);
+          // Album spanning the resume baseline: pre-baseline parts
+          // already queued keep delivering as their own job; the
+          // post-baseline parts must not merge into it (and vice
+          // versa the old job must not delete the new mapping).
+          if (job && job.stage === "prepare" && baselineSec
+              && job.messages.some((m) => m.date && m.date < baselineSec)) {
+            job.albumKey = null;
+            await this.saveJob(job);
+          } else if (job && job.stage === "prepare") {
+            const have = new Set(job.messages.map((m) => m.id));
+            for (const m of group.messages) if (!have.has(m.id)) job.messages.push(m);
+            job.messages.sort((a, b) => a.id - b.id);
+            job.readyAt = Date.now() + 45_000; // wait for remaining album parts
+            await this.saveJob(job);
+            await this.noteAccepted(group.ch.id, group.messages);
+            for (const m of group.messages) this.markSeen(group.ch.id, m.id);
+            continue;
+          }
+        }
+        const job = await this.enqueue({
+          channelId: group.ch.id, title: group.ch.title, username: group.ch.username || null,
+          messages: group.messages, albumKey: key,
+          readyAt: Date.now() + 45_000,
+        });
+        await this.ctx.storage.put(key, job.id);
+        await this.noteAccepted(group.ch.id, group.messages);
+        for (const m of group.messages) this.markSeen(group.ch.id, m.id);
+      } else {
+        await this.enqueue({
+          channelId: group.ch.id, title: group.ch.title, username: group.ch.username || null, messages: group.messages,
+        });
+        await this.noteAccepted(group.ch.id, group.messages);
+        for (const m of group.messages) this.markSeen(group.ch.id, m.id);
+      }
+    }
+  }
+
+  async noteAccepted(channelId, messages) {
+    const maxId = Math.max(0, ...messages.map((m) => m.id));
+    if (!maxId) return;
+    const channels = await this.channels();
+    const ch = channels.find((c) => String(c.id) === String(channelId));
+    if (ch && maxId > (ch.lastAcceptedId || 0)) {
+      ch.lastAcceptedId = maxId;
+      await this.ctx.storage.put("channels", channels);
+    }
+  }
+
+  // Recover unseen posts of one channel from history, newest page first,
+  // walking older until `stopAfterId` (already accepted/delivered) or
+  // `sinceTs` (first-sync window). Bounded pages per call; a pending
+  // cursor continues on later ticks so a burst larger than one page is
+  // never dropped. Returns true when fully caught up.
+  async recoverChannelHistory(ch, { stopAfterId = 0, sinceTs = 0, offsetId = 0, maxPages = 20 } = {}) {
+    // History pages arrive newest-first; collect every page first and
+    // enqueue once, oldest-first, so a burst keeps post order.
+    const collected = [];
+    let offset = offsetId;
+    let caughtUp = false;
+    for (let page = 0; page < maxPages; page++) {
+      const messages = await this.rpc(
+        encodeGetChannelHistory(ch.id, ch.accessHash, 100, offset),
+        { decode: parseChannelHistory });
+      const real = messages.filter((m) => m && m.id)
+        .sort((a, b) => b.id - a.id);
+      if (!real.length) { caughtUp = true; break; }
+      collected.push(...real.filter((m) =>
+        m.id > stopAfterId && (!sinceTs || m.date >= sinceTs)));
+      const oldest = real[real.length - 1];
+      if (oldest.id <= stopAfterId) { caughtUp = true; break; }
+      if (sinceTs && oldest.date < sinceTs) { caughtUp = true; break; }
+      if (real.length < 100) { caughtUp = true; break; }
+      offset = oldest.id;
+    }
+    if (collected.length) {
+      await this.acceptMessages(collected.map((m) => ({
+        ...m, peerKind: "channel", peerId: String(ch.id),
+      })));
+    }
+    if (caughtUp) return true;
+    const pending = await this.get("pending-history-recovery", []);
+    const item = { channelId: ch.id, stopAfterId, sinceTs, offsetId: offset };
+    const idx = pending.findIndex((x) => String(x.channelId) === String(ch.id));
+    if (idx >= 0) pending[idx] = item; else pending.push(item);
+    await this.ctx.storage.put("pending-history-recovery", pending);
+    return false;
+  }
+  async historyRecoveryStep() {
+    const pending = await this.get("pending-history-recovery", []);
+    if (!pending.length) return false;
+    const item = pending[0];
+    const channels = await this.channels();
+    const ch = channels.find((c) => String(c.id) === String(item.channelId));
+    if (!ch || !ch.locked) {
+      pending.shift();
+      await this.ctx.storage.put("pending-history-recovery", pending);
+      return true;
+    }
+    pending.shift();
+    await this.ctx.storage.put("pending-history-recovery", pending);
+    try {
+      await this.recoverChannelHistory(ch, item);
+    } catch (err) {
+      // Cursor must survive transient RPC failures; dedupe makes a
+      // replayed page harmless.
+      const again = await this.get("pending-history-recovery", []);
+      if (!again.some((x) => String(x.channelId) === String(item.channelId))) {
+        again.push({ ...item, readyAt: Date.now() + 60_000 });
+        await this.ctx.storage.put("pending-history-recovery", again);
+      }
+      throw err;
+    }
+    return true;
+  }
+
+  // ---------- monitoring ----------
+  // Off->on resync: re-baseline account + locked-channel pts to now
+  // WITHOUT enqueueing off-period history. Posts published at/after
+  // the baseline that already exist by the time a channel is synced
+  // (resync delayed by flood/backoff, rapid toggle) are still
+  // accepted via the date filter; only older posts are skipped.
+  // Bounded batches per tick; progress persists in settings, so a
+  // DO reset or flood wait resumes exactly where it stopped.
+  async monitoringResyncStep() {
+    const settings = await this.settings();
+    const resync = settings.monitoringResync;
+    if (!settings.monitoring || !resync) return false;
+    if ((resync.nextAt || 0) > Date.now()) return false;
+    const baselineSec = Math.floor((resync.baselineAt || Date.now()) / 1000);
+    const deadline = Date.now() + 8_000; // bounded step, monitor keeps cadence
+    let conn = null;
+    try {
+      conn = await this.openMonitorConnection();
+      if (!resync.accountDone) {
+        const state = await conn.call(encodeGetState(),
+          { decode: parseGetState, timeoutMs: 25_000 });
+        const mt = await this.mt();
+        await this.ctx.storage.put("mtproto-state", {
+          ...mt, pts: state.pts, qts: state.qts, date: state.date,
+          seq: state.seq, slicePending: undefined,
+          floodUntil: undefined, backoffUntil: undefined, errorStreak: 0,
+        });
+        resync.accountDone = true;
+        await this.ctx.storage.put("settings", settings);
+        // Fall through: channel sync continues in this same step, and
+        // normal monitoring may already run between resync steps --
+        // the baseline date filter blocks off-period posts, so post
+        // acceptance no longer waits for every channel to sync.
+      }
+      // Channels locked while off (or during resync) join the sync.
+      let channels = await this.channels();
+      const lockedIds = channels.filter((c) => c.locked)
+        .map((c) => String(c.id));
+      for (const id of lockedIds) {
+        if (!resync.remaining.includes(id) && !resync.done.includes(id)
+            && !resync.failed.includes(id)) resync.remaining.push(id);
+      }
+      resync.remaining = resync.remaining.filter((id) =>
+        lockedIds.includes(id));
+
+      // Bulk phase: one getDialogs page carries dialog pts + top
+      // message for ~50 chats at once. A locked channel whose top
+      // post predates the baseline is synced from that alone -- no
+      // per-channel RPC. Only channels with a post-baseline top post
+      // (or absent from dialogs) fall through to the per-channel
+      // phase below. This turns 52 sequential RPCs into ~2.
+      while (!resync.dialogsDone && resync.remaining.length
+          && Date.now() < deadline) {
+        const res = await conn.call(encodeGetDialogs({
+          offsetDate: resync.dialogOffsetDate || 0,
+          offsetId: resync.dialogOffsetId || 0,
+          offsetPeer: resync.dialogOffsetPeer || null, limit: 50,
+        }), { decode: parseDialogsPage, timeoutMs: 25_000 });
+        resync.dialogPages = (resync.dialogPages || 0) + 1;
+        channels = await this.channels();
+        const byId = new Map(channels.map((c) => [String(c.id), c]));
+        let channelsChanged = false;
+        for (const d of res.dialogs) {
+          const id = String(d.peerId);
+          if (!resync.remaining.includes(id)) continue;
+          const ch = byId.get(id);
+          if (!ch || !ch.locked) continue;
+          const top = res.messages.find((m) =>
+            m.peerKind === d.peerKind && String(m.peerId) === id
+            && m.id === d.topMessage);
+          if (!top || !top.date || top.date >= baselineSec) continue;
+          if (d.peerKind === "channel" && d.pts) ch.pts = d.pts;
+          if (d.topMessage > (ch.lastAcceptedId || 0)) {
+            ch.lastAcceptedId = d.topMessage;
+          }
+          channelsChanged = true;
+          resync.remaining = resync.remaining.filter((x) => x !== id);
+          resync.done.push(id);
+        }
+        if (channelsChanged) {
+          await this.ctx.storage.put("channels", channels);
+        }
+        const last = res.dialogs[res.dialogs.length - 1];
+        const key = last
+          && `${last.peerKind}:${last.peerId}:${last.topMessage}`;
+        const msg = last && res.messages.find((m) =>
+          m.peerKind === last.peerKind
+          && String(m.peerId) === String(last.peerId)
+          && m.id === last.topMessage);
+        if (!last || res.dialogs.length < 50 || !msg
+            || (resync.dialogSeenKeys || []).includes(key)
+            || resync.dialogPages >= 20) {
+          resync.dialogsDone = true;
+        } else {
+          resync.dialogSeenKeys = [...(resync.dialogSeenKeys || []), key];
+          resync.dialogOffsetDate = msg.date;
+          resync.dialogOffsetId = last.topMessage;
+          resync.dialogOffsetPeer = { kind: last.peerKind, id: last.peerId,
+            accessHash: res.peerAccess.get(
+              `${last.peerKind}:${last.peerId}`) || 0 };
+        }
+        await this.ctx.storage.put("settings", settings);
+      }
+
+      // Per-channel phase for whatever bulk sync could not cover:
+      // parallel RPC waves of 4 on the one persistent connection
+      // (fetch in parallel, process sequentially so storage writes
+      // stay ordered), several waves per step within the deadline.
+      while (resync.dialogsDone && resync.remaining.length
+          && Date.now() < deadline) {
+        const batch = resync.remaining.slice(0, 4);
+        channels = await this.channels();
+        const byId = new Map(channels.map((c) => [String(c.id), c]));
+        const fetched = await Promise.all(batch.map(async (channelId) => {
+          const ch = byId.get(channelId);
+          if (!ch || !ch.locked || ch.kind === "chat" || !ch.accessHash) {
+            return { channelId, skip: true };
+          }
+          try {
+            // pts=1 -> channelDifferenceTooLong: dialog pts/top +
+            // recent messages, without walking the whole gap.
+            const diff = await conn.call(
+              encodeGetChannelDifference(ch.id, ch.accessHash, 1, 100),
+              { decode: parseChannelDifference, timeoutMs: 25_000 });
+            return { channelId, ch, diff };
+          } catch (err) {
+            return { channelId, ch, err };
+          }
+        }));
+        for (const item of fetched) {
+          const { channelId } = item;
+          if (item.skip) {
+            resync.remaining = resync.remaining.filter((id) => id !== channelId);
+            resync.done.push(channelId);
+            continue;
+          }
+          if (item.err) {
+            const text = String((item.err && item.err.message) || item.err);
+            if (/FLOOD_WAIT_(\d+)/.test(text)) throw item.err;
+            if (/transport|timeout|closed/i.test(text)) throw item.err;
+            resync.attempts[channelId] = (resync.attempts[channelId] || 0) + 1;
+            console.error("resync channel failed", channelId,
+              resync.attempts[channelId], text.slice(0, 120));
+            if (resync.attempts[channelId] >= 5) {
+              // Do not block monitoring forever on one broken
+              // channel; the baseline date filter still protects
+              // it when the sweep reaches it later.
+              resync.remaining = resync.remaining
+                .filter((id) => id !== channelId);
+              resync.failed.push(channelId);
+              await this.warn(
+                `همگام‌سازی کانال «${item.ch.title}» هنگام شروع مانیتورینگ ناموفق بود؛ بررسی چرخشی بعداً آن را پوشش می‌دهد.`);
+            } else {
+              // Retry after the other channels, without stalling all.
+              resync.remaining = [...resync.remaining
+                .filter((id) => id !== channelId), channelId];
+            }
+            continue;
+          }
+          const { ch, diff } = item;
+          const messages = diff.messages || [];
+          const after = messages.filter((m) => m.date >= baselineSec);
+          const before = messages.filter((m) => m.date < baselineSec);
+          for (const m of before) this.markSeen(ch.id, m.id);
+          if (after.length) {
+            await this.acceptMessages(after.map((m) => ({
+              ...m, peerKind: "channel", peerId: String(ch.id),
+            })));
+          }
+          // A full recent page entirely at/after the baseline may
+          // hide more post-baseline posts behind it (long resync
+          // delay): recover those from history, baseline-bounded.
+          if (messages.length >= 100 && !before.length) {
+            const pending = await this.get("pending-history-recovery", []);
+            const pItem = { channelId: ch.id, stopAfterId: 0,
+              sinceTs: baselineSec, offsetId: 0 };
+            const idx = pending.findIndex((x) =>
+              String(x.channelId) === String(ch.id));
+            if (idx >= 0) pending[idx] = pItem; else pending.push(pItem);
+            await this.ctx.storage.put("pending-history-recovery", pending);
+          }
+          channels = await this.channels();
+          const fresh = channels.find((c) => String(c.id) === channelId);
+          if (fresh) {
+            if (diff.pts) fresh.pts = diff.pts;
+            const skippedTop = before.reduce((a, m) => Math.max(a, m.id), 0);
+            const top = diff.topMessage || 0;
+            const watermark = after.length ? skippedTop
+              : Math.max(skippedTop, top);
+            if (watermark > (fresh.lastAcceptedId || 0)) {
+              fresh.lastAcceptedId = watermark;
+            }
+            await this.ctx.storage.put("channels", channels);
+          }
+          resync.remaining = resync.remaining.filter((id) => id !== channelId);
+          resync.done.push(channelId);
+        }
+        await this.ctx.storage.put("settings", settings);
+      }
+
+      if (!resync.remaining.length) {
+        const durationMs = Date.now()
+          - (resync.startedAt || resync.baselineAt || Date.now());
+        const failedCount = (resync.failed || []).length;
+        settings.monitoringLastResyncMs = durationMs;
+        delete settings.monitoringResync;
+        await this.ctx.storage.put("settings", settings);
+        // The start notice already went out at tap time; only report
+        // completion when sync was slow or partially failed, so the
+        // common case is exactly one message.
+        if (durationMs > 60_000 || failedCount) {
+          await this.baleSend(
+            "✅ همگام‌سازی مانیتورینگ کامل شد."
+            + (failedCount
+              ? ` (${failedCount} کانال با بررسی چرخشی پوشش داده می‌شود.)`
+              : ""))
+            .catch((err) => console.error("resync complete notice failed",
+              String((err && err.message) || err)));
+        }
+        await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+        console.log("monitoring resync complete, baseline", baselineSec,
+          "durationMs", durationMs, "failed", failedCount);
+      }
+      return true;
+    } catch (err) {
+      const text = String((err && err.message) || err);
+      const flood = /FLOOD_WAIT_(\d+)/.exec(text);
+      const mt = await this.mt();
+      if (flood) {
+        mt.floodUntil = Date.now() + Number(flood[1]) * 1000;
+        resync.nextAt = mt.floodUntil;
+      } else {
+        mt.backoffUntil = Date.now() + 5_000;
+        resync.nextAt = mt.backoffUntil;
+      }
+      await this.ctx.storage.put("mtproto-state", mt);
+      await this.ctx.storage.put("settings", settings);
+      console.error("monitoring resync failed", text.slice(0, 160));
+      return true;
+    } finally {
+      if (conn) conn.close();
+    }
+  }
+
+  async monitor() {
+    // Acceptance waits only for the account re-baseline (getState);
+    // per-channel pts sync continues in the background while the
+    // baseline date filter drops off-period posts.
+    const settings0 = await this.settings();
+    if (!settings0.monitoring
+        || (settings0.monitoringResync
+          && !settings0.monitoringResync.accountDone)) return;
+    const s = await this.mt();
+    const started = performance.now();
+    const next = { ...s, lastCheck: Date.now(), checks: (s.checks || 0) + 1 };
+    try {
+      if (!s.pts || !(s.date || s.stateDate)) {
+        const state = await this.rpc(encodeGetState(), { decode: parseGetState });
+        Object.assign(next, {
+          pts: state.pts, qts: state.qts, date: state.date, seq: state.seq,
+        });
+      } else {
+        // Drain difference slices in this invocation (bounded), so a
+        // burst of posts across many locked channels cannot leave a
+        // slice pending behind a long download job. State advances
+        // only after each slice's messages are durably enqueued.
+        let cur = { pts: s.pts, date: s.date || s.stateDate, qts: s.qts || 0 };
+        for (let slice = 0; slice < 20; slice++) {
+          const diff = await this.rpc(encodeGetDifference(cur),
+            { decode: parseDifference });
+          if (diff.kind === "tooLong") {
+            const state = await this.rpc(encodeGetState(), { decode: parseGetState });
+            Object.assign(next, {
+              pts: state.pts, qts: state.qts, date: state.date, seq: state.seq,
+            });
+            delete next.slicePending;
+            await this.warn("مانیتورینگ از همگام‌سازی عقب افتاده بود و بدون ارسال پست‌های قدیمی از نو همگام شد؛ پست‌های جاافتاده کانال‌های قفل‌شده با بررسی چرخشی بازیابی می‌شوند.");
+            break;
+          }
+          if (diff.kind === "empty") {
+            next.date = diff.date; next.seq = diff.seq;
+            delete next.slicePending;
+            break;
+          }
+          await this.acceptMessages(diff.messages);
+          Object.assign(next, {
+            pts: diff.state.pts, qts: diff.state.qts,
+            date: diff.state.date, seq: diff.state.seq,
+          });
+          cur = { pts: diff.state.pts, date: diff.state.date, qts: diff.state.qts };
+          if (diff.kind !== "slice") { delete next.slicePending; break; }
+          next.slicePending = true;
+        }
+      }
+      // Channel sweep: getDifference does not reliably carry every
+      // channel post, so rotate through locked channels with
+      // getChannelDifference (reused connection) and recover any
+      // post the difference missed. ~1/10 of channels per check (full
+      // sweep ~100s; more would flood Telegram with channel RPCs).
+      await this.sweepChannels(next).catch((err) =>
+        console.error("channel sweep failed", String(err && err.message || err)));
+      next.lastOk = true;
+      next.lastOkAt = Date.now();
+      next.error = null;
+      next.errorStreak = 0;
+      delete next.floodUntil;
+      delete next.backoffUntil;
+      // Update/link claims live 30 days (webhook redelivery window);
+      // ordinary seen rows prune at 7 days as before.
+      this.sql.exec(
+        "DELETE FROM seen WHERE ts < ? AND k NOT LIKE 'upd:%' AND k NOT LIKE 'linkmsg:%'",
+        Date.now() - 7 * 86400_000);
+      this.sql.exec(
+        "DELETE FROM seen WHERE ts < ? AND (k LIKE 'upd:%' OR k LIKE 'linkmsg:%')",
+        Date.now() - 30 * 86400_000);
+    } catch (err) {
+      next.lastOk = false;
+      next.error = `${(err && err.name) || "Error"}: ${String((err && err.message) || err).slice(0, 160)}`;
+      const flood = /FLOOD_WAIT_(\d+)/.exec(next.error);
+      next.errorStreak = (s.errorStreak || 0) + 1;
+      if (flood) {
+        next.floodUntil = Date.now() + Number(flood[1]) * 1000;
+      } else {
+        const backoff = Math.min(300_000, MONITOR_FAST_MS * 2 ** next.errorStreak);
+        next.backoffUntil = Date.now() + backoff;
+      }
+      console.error("monitor failed", next.error, "streak", next.errorStreak);
+    }
+    next.rpcMs = Math.round(performance.now() - started);
+    const current = await this.mt();
+    await this.ctx.storage.put("mtproto-state", { ...current, ...next });
+  }
+
+  async sweepChannels(next) {
+    const baselineSec = this.monitoringBaselineSec(await this.settings());
+    const channels = await this.channels();
+    const locked = channels.filter((c) => c.locked && c.kind !== "chat"
+      && c.accessHash);
+    if (!locked.length) return;
+    const batchSize = Math.max(3, Math.ceil(locked.length / 10)); // full sweep ~100s
+    let cursor = next.sweepCursor || 0;
+    const batch = [];
+    for (let i = 0; i < Math.min(batchSize, locked.length); i++) {
+      batch.push(locked[(cursor + i) % locked.length]);
+    }
+    next.sweepCursor = (cursor + batch.length) % locked.length;
+    const r = await this.resolveDcAuth(null);
+    const conn = await MtConnection.open(null, {
+      auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
+    });
+    let changed = false;
+    try {
+      for (const ch of batch) {
+        let diff;
+        try {
+          // pts=1 yields channelDifferenceTooLong with dialog pts +
+          // recent messages, which initializes a never-synced channel.
+          diff = await conn.call(
+            encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts || 1, 100),
+            { decode: parseChannelDifference, timeoutMs: 25_000 });
+        } catch (err) {
+          if (/FLOOD/.test(String(err.message))) break;
+          continue;
+        }
+        if (diff.kind === "tooLong") {
+          // Burst-safe recovery: never cap at N posts. A channel that
+          // was already synced recovers everything newer than the last
+          // accepted/delivered post; a never-synced channel recovers
+          // the last 2h (no history flood on first lock). History
+          // pagination continues via pending cursor if needed.
+          const stopAfterId = Math.max(ch.lastAcceptedId || 0, ch.lastDeliveredId || 0);
+          const sinceTs = Math.max(ch.pts ? 0 : Date.now() / 1000 - 7200,
+            baselineSec);
+          const oldest = (diff.messages || []).reduce(
+            (a, m) => Math.min(a, m.id), Infinity);
+          const oldestDate = (diff.messages || []).reduce(
+            (a, m) => Math.min(a, m.date || Infinity), Infinity);
+          const mayHaveMore = (diff.messages || []).length >= 100
+            && oldest > stopAfterId
+            && (!sinceTs || oldestDate >= sinceTs);
+          if (!mayHaveMore) {
+            const fresh = (diff.messages || []).filter((m) =>
+              m.id > stopAfterId && (!sinceTs || m.date >= sinceTs));
+            if (fresh.length) {
+              await this.acceptMessages(fresh.map((m) => ({
+                ...m, peerKind: "channel", peerId: String(ch.id),
+              })));
+            }
+          }
+          if (mayHaveMore) {
+            // Recovery walks all pages and enqueues oldest-first.
+            const pending = await this.get("pending-history-recovery", []);
+            const item = { channelId: ch.id, stopAfterId, sinceTs, offsetId: 0 };
+            const idx = pending.findIndex((x) => String(x.channelId) === String(ch.id));
+            if (idx >= 0) pending[idx] = item; else pending.push(item);
+            await this.ctx.storage.put("pending-history-recovery", pending);
+          } else if (!ch.pts && sinceTs) {
+            for (const m of diff.messages || []) {
+              if (m.date < sinceTs) this.markSeen(ch.id, m.id);
+            }
+          }
+          if (diff.pts) { ch.pts = diff.pts; changed = true; }
+        } else {
+          if (diff.messages && diff.messages.length) {
+            await this.acceptMessages(diff.messages.map((m) => ({
+              ...m, peerKind: m.peerKind || "channel",
+              peerId: m.peerId || String(ch.id),
+            })));
+          }
+          if (diff.pts && diff.pts !== ch.pts) { ch.pts = diff.pts; changed = true; }
+          // Non-final difference: keep continuing until final (bounded
+          // pages per sweep; pts only advances past enqueued batches,
+          // so a later sweep resumes exactly where this one stopped).
+          let guard = 0;
+          while (diff.kind === "difference" && diff.final === false && guard++ < 10) {
+            const more = await conn.call(
+              encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts, 100),
+              { decode: parseChannelDifference, timeoutMs: 25_000 }).catch(() => null);
+            if (!more) break;
+            if (more.messages && more.messages.length) {
+              await this.acceptMessages(more.messages.map((m) => ({
+                ...m, peerKind: m.peerKind || "channel",
+                peerId: m.peerId || String(ch.id),
+              })));
+            }
+            if (more.pts) { ch.pts = more.pts; changed = true; }
+            diff = more;
+            if (more.kind !== "difference") break;
+          }
+        }
+      }
+    } finally {
+      conn.close();
+      if (changed) {
+        const fresh = await this.channels();
+        const ptsById = new Map(batch.map((c) => [String(c.id), c.pts]));
+        for (const c of fresh) {
+          if (ptsById.has(String(c.id))) c.pts = ptsById.get(String(c.id));
+        }
+        await this.ctx.storage.put("channels", fresh);
+      }
+    }
+  }
+
+  async channelDifferenceStep() {
+    const pending = await this.get("pending-channel-diff", []);
+    if (!pending.length) return false;
+    const item = pending[0];
+    const channels = await this.channels();
+    const ch = channels.find((c) => String(c.id) === String(item.channelId));
+    if (!ch) {
+      pending.shift();
+      await this.ctx.storage.put("pending-channel-diff", pending);
+      return true;
+    }
+    const diff = await this.rpc(
+      encodeGetChannelDifference(ch.id, ch.accessHash, item.pts),
+      { decode: parseChannelDifference });
+    if (diff.kind === "tooLong") {
+      // Gap too large for difference: recover from history everything
+      // newer than the last accepted/delivered post (burst-safe,
+      // paginated), instead of dropping it.
+      const stopAfterId = Math.max(ch.lastAcceptedId || 0, ch.lastDeliveredId || 0);
+      const sinceTs = Math.max(stopAfterId ? 0 : Date.now() / 1000 - 7200,
+        this.monitoringBaselineSec(await this.settings()));
+      await this.recoverChannelHistory(ch, { stopAfterId, sinceTs });
+      if (diff.pts) ch.pts = Math.max(ch.pts || 0, diff.pts);
+      pending.shift();
+    } else {
+      await this.acceptMessages(diff.messages.map((m) => ({ ...m, pts: diff.pts, ptsCount: 1 })));
+      if (diff.pts) ch.pts = Math.max(ch.pts || 0, diff.pts);
+      if (diff.kind === "empty" || diff.final !== false) pending.shift();
+      else item.pts = diff.pts;
+    }
+    const fresh = await this.channels();
+    const freshCh = fresh.find((c) => String(c.id) === String(ch.id));
+    if (freshCh && ch.pts) freshCh.pts = Math.max(freshCh.pts || 0, ch.pts);
+    await this.ctx.storage.put("channels", fresh);
+    await this.ctx.storage.put("pending-channel-diff", pending);
+    return true;
+  }
+
+  // ---------- summary + download button (defer media) ----------
+  mediaKindLabel(job) {
+    const files = job.files || [];
+    if (!files.length) return "متن";
+    if (files.length > 1) return `آلبوم (${files.length} فایل)`;
+    const f = files[0];
+    if (f.sticker) return "استیکر";
+    if (f.voice) return "ویس";
+    if (f.round) return "ویدیومسیج";
+    if (f.kind === "photo") return "عکس";
+    if (f.isVideo || f.kind === "video") return "ویدیو";
+    if ((f.mime || "").startsWith("audio/")) return "صدا";
+    if ((f.mime || "").startsWith("image/")) return "عکس";
+    return "فایل";
+  }
+  async sendPendingSummary(job) {
+    const postLink = job.directUrl || (job.messages && job.messages.length
+      ? this.postLinkFor(job.channelId, job.username, (job.messages[0] && job.messages[0].id) || job.id)
+      : "");
+    const text = summaryText({
+      title: job.title, mediaKind: this.mediaKindLabel(job),
+      sizeBytes: job.totalSize || 0,
+      filename: (job.files && job.files[0] && job.files[0].fileName) || "",
+      caption: job.caption || "", postLink,
+      replyLink: this.replyLinkFor(job),
+    });
+    const result = await this.baleSend(esc(text), {
+      inline_keyboard: [[{
+        text: "⬇️ دانلود پست", callback_data: `dl:${job.id}`,
+      }]],
+    });
+    job.summaryMsgId = result && result.message_id;
+    job.summaryText = text;
+  }
+
+  // ---------- job preparation ----------
+  async prepareJob(job) {
+    if (job.directLink) {
+      const meta = job.directMeta || {};
+      job.template = await this.templateSettings();
+      const size = meta.sizeBytes || 0;
+      job.files = [{
+        msgId: 0, kind: meta.kind || "document",
+        isVideo: meta.kind === "video",
+        sticker: meta.kind === "sticker",
+        stickerKind: meta.kind === "sticker" ? "static" : null,
+        mime: meta.mime || "application/octet-stream",
+        fileName: meta.filename || "file.bin",
+        size, downloaded: 0, crc: 0, done: false, rowSize: ROW_NEW,
+      }];
+      job.specials = [];
+      job.caption = meta.filename || "";
+      job.totalSize = size;
+      job.shareToOthers = false;
+      job.hasSticker = meta.kind === "sticker";
+      const isApk = /\.apk$/i.test(meta.filename || "");
+      job.mode = (size > 20 * 1048576 || isApk) && !job.hasSticker
+        ? "zip" : "direct";
+      if (job.hasSticker) {
+        job.captionFollowUp = job.caption;
+        job.captionFollowUpSent = false;
+      }
+      // Direct links always summary+button first.
+      job.stage = "pending";
+      job.pendingExpiresAt = Date.now() + 48 * 3600_000;
+      job.readyAt = job.pendingExpiresAt;
+      job.fileIdx = 0; job.partIdx = 0; job.textIdx = 0;
+      await this.saveJob(job);
+      await this.sendPendingSummary(job);
+      await this.saveJob(job);
+      return;
+    }
+    const channels = await this.channels();
+    const ch = channels.find((c) => String(c.id) === String(job.channelId))
+      || job.manualChannel || {};
+    const capMB = job.manualCapMB || ch.capMB || DEFAULT_CAP_MB;
+    job.template = await this.templateSettings();
+    if (!job.username && ch.username) job.username = ch.username;
+    const files = [];
+    const specials = [];
+    let caption = "";
+    for (const msg of job.messages) {
+      const text = expandedText(msg);
+      if (text && !caption) caption = text;
+      else if (text && text !== caption) caption += `\n${text}`;
+      if (msg.media && msg.media.special) {
+        // Poll/location/venue/contact/dice: re-sent natively, no file.
+        specials.push(msg.media.special);
+        if (msg.media.attached) {
+          files.push({
+            msgId: msg.id, ...msg.media.attached,
+            downloaded: 0, crc: 0, done: false, rowSize: ROW_NEW,
+          });
+        }
+      } else if (msg.media) {
+        files.push({
+          msgId: msg.id, ...msg.media,
+          downloaded: 0, crc: 0, done: false, rowSize: ROW_NEW,
+        });
+      }
+    }
+    job.caption = caption;
+    job.shareToOthers = !job.manualLink && ch.shareToOthers !== false;
+    job.files = files;
+    job.specials = specials;
+    job.totalSize = files.reduce((a, f) => a + (f.size || 0), 0);
+    const isApk = files.some((f) => /\.apk$/i.test(f.fileName || ""));
+    // Stickers always go as stickers (like APK always zips), whatever
+    // the channel zip toggle says. sendSticker carries no caption, so
+    // channel attribution + any caption follow as a text message.
+    job.hasSticker = files.some((f) => f.sticker);
+    job.mode = !files.length && specials.length ? "special"
+      : !files.length ? "text"
+      : files.every((f) => f.sticker) ? "sticker"
+      : job.hasSticker && !isApk ? "direct"
+      : specials.length ? "direct"
+      : (job.forceEncrypted || this.zipEnabled(ch) || isApk) ? "zip" : "direct";
+    if (job.forceEncrypted) job.docFallback = 8;
+    if (job.hasSticker && job.mode !== "zip") {
+      job.captionFollowUp = caption;
+      job.captionFollowUpSent = false;
+    }
+    if (job.totalSize > capMB * 1048576) {
+      await this.warn(
+        `پست کانال «${job.title}» حجم ${fmtMB(job.totalSize)} دارد و از سقف ${capMB}MB این کانال بیشتر است؛ ارسال نشد.`);
+      console.log("job skipped over cap", job.id, job.totalSize);
+      await this.deleteJob(job);
+      return;
+    }
+    // Bale media caption limit is 1024: keep head + expanded link lines
+    // in the caption and send the full caption as a follow-up message.
+    if (files.length && !job.hasSticker && caption && this.captionFor(job).length >= 1024
+        && caption.length > 900) {
+      const linkLines = caption.split("\n").filter((l) => l.startsWith("🔗 "));
+      job.captionShort = linkLines.join("\n");
+      job.captionOverflow = caption;
+      job.captionTextIdx = 0;
+    }
+    // ارسال با دکمه: media posts (and always direct links) first get
+    // a summary + download button; the file downloads only on click.
+    // Pending records live 48h in DO (job stage "pending").
+    const settings = await this.settings();
+    if (files.length && !job.pendingClicked
+        && (job.directLink || settings.deferMedia)) {
+      job.stage = "pending";
+      job.pendingExpiresAt = Date.now() + 48 * 3600_000;
+      job.readyAt = job.pendingExpiresAt;
+      job.fileIdx = 0;
+      job.partIdx = 0;
+      job.textIdx = 0;
+      await this.saveJob(job);
+      await this.sendPendingSummary(job);
+      await this.saveJob(job);
+      return;
+    }
+    job.stage = files.length ? "download" : "upload";
+    job.fileIdx = 0;
+    job.partIdx = 0;
+    job.textIdx = 0;
+    await this.saveJob(job);
+  }
+
+  async refreshFileReference(job, file) {
+    const channels = await this.channels();
+    const ch = channels.find((c) => String(c.id) === String(job.channelId));
+    if (!ch) throw new Error("channel missing for refresh");
+    const messages = await this.rpc(
+      encodeGetChannelMessages(ch.id, ch.accessHash, [file.msgId]),
+      { decode: parseChannelMessages });
+    const media = messages[0] && messages[0].media;
+    if (!media) throw new Error("message media gone");
+    file.location = media.location;
+    file.dcId = media.dcId;
+    if (media.size) file.size = media.size;
+  }
+
+  rowSize(job, fileIdx) { return job.files[fileIdx].rowSize || ROW; }
+
+  storeChunk(job, fileIdx, offset, data) {
+    const rowSize = this.rowSize(job, fileIdx);
+    const write = () => {
+      let pos = 0;
+      while (pos < data.length) {
+        const rowIdx = Math.floor((offset + pos) / rowSize);
+        const rowOff = (offset + pos) % rowSize;
+        const take = Math.min(rowSize - rowOff, data.length - pos);
+        const isLast = offset + pos + take >= (job.files[fileIdx].size || 0);
+        if (rowOff === 0 && (take === rowSize || isLast)) {
+          // Full-row overwrite: no read-modify-write needed.
+          this.sql.exec(
+            "INSERT OR REPLACE INTO chunks (job,file,idx,data) VALUES (?,?,?,?)",
+            job.id, fileIdx, rowIdx, data.subarray(pos, pos + take));
+        } else {
+          let row = new Uint8Array(rowSize);
+          const existing = this.sqlOne(
+            "SELECT data FROM chunks WHERE job=? AND file=? AND idx=?",
+            job.id, fileIdx, rowIdx);
+          if (existing) row.set(new Uint8Array(existing.data));
+          row.set(data.subarray(pos, pos + take), rowOff);
+          const stored = isLast ? row.subarray(0, rowOff + take) : row;
+          this.sql.exec(
+            "INSERT OR REPLACE INTO chunks (job,file,idx,data) VALUES (?,?,?,?)",
+            job.id, fileIdx, rowIdx, stored);
+        }
+        pos += take;
+      }
+    };
+    if (this.ctx.storage.transactionSync) this.ctx.storage.transactionSync(write);
+    else write();
+  }
+
+  readRange(job, fileIdx, start, end) {
+    const rowSize = this.rowSize(job, fileIdx);
+    const out = new Uint8Array(end - start);
+    const firstRow = Math.floor(start / rowSize);
+    const lastRow = Math.floor((end - 1) / rowSize);
+    let pos = start;
+    for (const row of this.sql.exec(
+      "SELECT idx, data FROM chunks WHERE job=? AND file=? AND idx>=? AND idx<=? ORDER BY idx",
+      job.id, fileIdx, firstRow, lastRow)) {
+      const data = new Uint8Array(row.data);
+      const rowStart = row.idx * rowSize;
+      const from = Math.max(start, rowStart);
+      const to = Math.min(end, rowStart + data.length);
+      if (from >= to) continue;
+      out.set(data.subarray(from - rowStart, to - rowStart), from - start);
+      pos = to;
+    }
+    if (pos < end) throw new Error("temp chunk missing");
+    return out;
+  }
+  // Raw chunk rows for derived data (deflated copies live at
+  // fileIdx 100+i so originals stay untouched for other fallbacks).
+  storeRawChunk(job, fileIdx, offset, data, rowSize) {
+    let pos = 0;
+    while (pos < data.length) {
+      const rowIdx = Math.floor((offset + pos) / rowSize);
+      const rowOff = (offset + pos) % rowSize;
+      const take = Math.min(rowSize - rowOff, data.length - pos);
+      if (rowOff === 0) {
+        this.sql.exec(
+          "INSERT OR REPLACE INTO chunks (job,file,idx,data) VALUES (?,?,?,?)",
+          job.id, fileIdx, rowIdx, data.subarray(pos, pos + take));
+      } else {
+        const existing = this.sqlOne(
+          "SELECT data FROM chunks WHERE job=? AND file=? AND idx=?",
+          job.id, fileIdx, rowIdx);
+        const row = new Uint8Array(rowOff + take);
+        if (existing) row.set(new Uint8Array(existing.data).subarray(0, rowOff));
+        row.set(data.subarray(pos, pos + take), rowOff);
+        this.sql.exec(
+          "INSERT OR REPLACE INTO chunks (job,file,idx,data) VALUES (?,?,?,?)",
+          job.id, fileIdx, rowIdx, row);
+      }
+      pos += take;
+    }
+  }
+  readRangeRaw(job, fileIdx, start, end, rowSize) {
+    const out = new Uint8Array(end - start);
+    const firstRow = Math.floor(start / rowSize);
+    const lastRow = Math.floor((end - 1) / rowSize);
+    let pos = start;
+    for (const row of this.sql.exec(
+      "SELECT idx, data FROM chunks WHERE job=? AND file=? AND idx>=? AND idx<=? ORDER BY idx",
+      job.id, fileIdx, firstRow, lastRow)) {
+      const data = new Uint8Array(row.data);
+      const rowStart = row.idx * rowSize;
+      const from = Math.max(start, rowStart);
+      const to = Math.min(end, rowStart + data.length);
+      if (from >= to) continue;
+      out.set(data.subarray(from - rowStart, to - rowStart), from - start);
+      pos = to;
+    }
+    if (pos < end) throw new Error("temp chunk missing");
+    return out;
+  }
+  // Deflate each file into raw chunk rows (streaming, bounded
+  // memory) for the compressed-ZIP fallback level.
+  async prepareDeflated(job) {
+    if (job.deflated) return;
+    const sizes = {};
+    for (let i = 0; i < job.files.length; i++) {
+      const file = job.files[i];
+      const cs = new CompressionStream("deflate-raw");
+      const writer = cs.writable.getWriter();
+      const reader = cs.readable.getReader();
+      let outOff = 0;
+      const pump = (async () => {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          this.storeRawChunk(job, 100 + i, outOff, value, ROW_NEW);
+          outOff += value.length;
+        }
+      })();
+      for (let off = 0; off < file.size; off += ROW_NEW) {
+        await writer.write(this.readRange(
+          job, i, off, Math.min(file.size, off + ROW_NEW)));
+      }
+      await writer.close();
+      await pump;
+      sizes[i] = outOff;
+      console.log("deflated file", job.id, i, file.size, "->", outOff);
+    }
+    job.deflated = sizes;
+    await this.saveJob(job);
+  }
+
+  // One alarm tick downloads in a burst: batches of DOWNLOAD_PARALLEL
+  // 1MB chunks fetched concurrently over reusable MTProto connections,
+  // stored in order, progress saved after every batch (job state from
+  // the old sequential pipeline is fully compatible: offsets are
+  // arbitrary and only ever advance contiguously). The burst stays
+  // under the 10s monitor cadence; monitoring preempts the next tick.
+  async downloadStep(job) {
+    const deadline = Date.now() + DOWNLOAD_BURST_MS;
+    let refreshes = 0;
+    for (;;) {
+      const file = job.files[job.fileIdx];
+      if (!file) { job.stage = "upload"; await this.saveJob(job); return; }
+      if (job.directLink) {
+        await this.downloadDirectStep(job, file, deadline);
+        if (file.done) job.fileIdx++;
+        if (job.fileIdx >= job.files.length) {
+          job.stage = "upload"; job.fileIdx = 0; job.partIdx = 0;
+          await this.saveJob(job);
+          return;
+        }
+        await this.saveJob(job);
+        return;
+      } else if (file.cached && !file.downloaded) {
+        const data = unb64(file.cached);
+        this.storeChunk(job, job.fileIdx, 0, data);
+        file.crc = crcUpdate(0, data);
+        file.downloaded = data.length;
+        file.size = data.length;
+        file.done = true;
+        delete file.cached;
+      } else {
+        // Build the next batch of chunk specs. Precise getFile: limit
+        // must divide offset (and be a multiple of 1024), else rpc 400
+        // LIMIT_INVALID; shrink the first chunk until it divides.
+        const specs = [];
+        let offset = file.downloaded;
+        while (specs.length < DOWNLOAD_PARALLEL
+            && (!file.size || offset < file.size)) {
+          let limit = CHUNK;
+          while (offset % limit !== 0) limit /= 2;
+          specs.push({ offset, limit });
+          offset += limit;
+          if (!file.size) break; // unknown size: one chunk, learn EOF
+        }
+        if (!specs.length) { file.done = true; }
+        else {
+          const batchStart = Date.now();
+          let results;
+          try {
+            const pool = await this.downloadPool(file.dcId);
+            results = await Promise.all(specs.map((s, i) =>
+              pool.conns[i % pool.conns.length].call(
+                encodeGetFile(file.location, s.offset, s.limit),
+                { decode: parseUploadFile, timeoutMs: 60_000 })));
+          } catch (err) {
+            if (/transport error 404/.test(String(err.message))
+                && refreshes < 3) {
+              // Auth key not found on the media DC: recreate cross-DC
+              // auth, refetch the message for a fresh file reference,
+              // and retry the same chunk instead of parking the post.
+              refreshes++;
+              await this.invalidateDcAuth(file.dcId);
+              await this.refreshFileReference(job, file)
+                .catch((e) => console.error("file reference refresh failed",
+                  String((e && e.message) || e).slice(0, 140)));
+              await this.saveJob(job);
+              continue;
+            }
+            if (/FILE_REFERENCE_EXPIRED|FILE_REFERENCE_INVALID/.test(String(err.message))
+                && refreshes < 2) {
+              refreshes++;
+              await this.refreshFileReference(job, file);
+              await this.saveJob(job);
+              continue;
+            }
+            this.closeDownloadPool(); // dead sockets must not be reused
+            if (/transport closed|websocket|timeout/i.test(String(err.message))
+                && refreshes < 4) {
+              refreshes++;
+              continue; // retry same batch on a fresh pool, no job penalty
+            }
+            throw err;
+          }
+          let batchBytes = 0;
+          for (let i = 0; i < specs.length; i++) {
+            const data = results[i];
+            if (!data.length) throw new Error("empty file chunk");
+            const remaining = Math.max(0, file.size - file.downloaded);
+            const take = data.length > remaining && remaining > 0
+              ? data.subarray(0, remaining) : data;
+            this.storeChunk(job, job.fileIdx, file.downloaded, take);
+            file.crc = crcUpdate(file.crc || 0, take);
+            file.downloaded += take.length;
+            batchBytes += take.length;
+            if (data.length < specs[i].limit) { // short read = EOF
+              file.size = file.downloaded;
+              file.done = true;
+              break;
+            }
+            if (file.size && file.downloaded >= file.size) { file.done = true; break; }
+          }
+          const batchMs = Math.max(1, Date.now() - batchStart);
+          console.log("download batch", job.id,
+            `${(batchBytes / 1048576).toFixed(1)}MB`, `${batchMs}ms`,
+            `${(batchBytes / 1048576 / (batchMs / 1000)).toFixed(2)}MB/s`,
+            `total ${file.downloaded}/${file.size}`);
+        }
+      }
+      if (file.done) job.fileIdx++;
+      if (job.fileIdx >= job.files.length) {
+        job.stage = "upload";
+        job.fileIdx = 0; // upload indexes files from the start again
+        job.partIdx = 0;
+        this.closeDownloadPool();
+        await this.saveJob(job);
+        return;
+      }
+      await this.saveJob(job);
+      if (Date.now() >= deadline) return;
+    }
+  }
+
+  // ---------- ZIP (stored) segments ----------
+  // Traditional ZipCrypto (weak, but Bale's content scan cannot read
+  // inside; password is shown in the caption). Last-resort packaging
+  // when every plain variant was permission_denied.
+  zipCryptoKeys(password) {
+    const keys = [0x12345678, 0x23456789, 0x34567890];
+    const step = (c) => {
+      keys[0] = (CRC_TABLE[(keys[0] ^ c) & 0xff] ^ (keys[0] >>> 8)) >>> 0;
+      keys[1] = (keys[1] + (keys[0] & 0xff)) >>> 0;
+      keys[1] = (Math.imul(keys[1], 134775813) + 1) >>> 0;
+      keys[2] = (CRC_TABLE[(keys[2] ^ (keys[1] >>> 24)) & 0xff]
+        ^ (keys[2] >>> 8)) >>> 0;
+    };
+    for (const c of new TextEncoder().encode(password)) step(c);
+    return { keys, step };
+  }
+  zipCryptoEncrypt(password, crc, data) {
+    const { keys, step } = this.zipCryptoKeys(password);
+    const header = new Uint8Array(12);
+    crypto.getRandomValues(header.subarray(0, 11));
+    header[11] = (crc >>> 24) & 0xff;
+    const out = new Uint8Array(12 + data.length);
+    const encByte = (c) => {
+      const t = (keys[2] | 2) >>> 0;
+      const k = ((Math.imul(t, t ^ 1) >>> 8) & 0xff);
+      const e = c ^ k;
+      step(c);
+      return e;
+    };
+    for (let i = 0; i < 12; i++) out[i] = encByte(header[i]);
+    for (let i = 0; i < data.length; i++) out[12 + i] = encByte(data[i]);
+    return out;
+  }
+  async prepareEncrypted(job) {
+    if (job.encrypted) return;
+    for (let i = 0; i < job.files.length; i++) {
+      const file = job.files[i];
+      // Encrypt in 1MB slices; ZipCrypto is a stream cipher whose
+      // state carries across slices, so encrypt the whole entry in
+      // one pass over stored chunks (bounded by cap, streamed rows).
+      const { keys, step } = this.zipCryptoKeys("1234");
+      const encByte = (c) => {
+        const t = (keys[2] | 2) >>> 0;
+        const k = ((Math.imul(t, t ^ 1) >>> 8) & 0xff);
+        const e = c ^ k;
+        step(c);
+        return e;
+      };
+      const header = new Uint8Array(12);
+      crypto.getRandomValues(header.subarray(0, 11));
+      header[11] = ((file.crc || 0) >>> 24) & 0xff;
+      let outOff = 0;
+      const headEnc = new Uint8Array(12);
+      for (let j = 0; j < 12; j++) headEnc[j] = encByte(header[j]);
+      this.storeRawChunk(job, 200 + i, outOff, headEnc, ROW_NEW);
+      outOff += 12;
+      for (let off = 0; off < file.size; off += ROW_NEW) {
+        const data = this.readRange(job, i, off,
+          Math.min(file.size, off + ROW_NEW));
+        const enc = new Uint8Array(data.length);
+        for (let j = 0; j < data.length; j++) enc[j] = encByte(data[j]);
+        this.storeRawChunk(job, 200 + i, outOff, enc, ROW_NEW);
+        outOff += enc.length;
+      }
+      console.log("encrypted file", job.id, i, file.size, "->", outOff);
+    }
+    job.encrypted = true;
+    await this.saveJob(job);
+  }
+
+  zipSegments(job) {
+    const enc = new TextEncoder();
+    const entries = [];
+    const postText = `کانال: ${job.title}\n`
+      + (this.replyLinkFor(job)
+        ? `${replyLinkLine(this.replyLinkFor(job))}\n` : "")
+      + `\n${job.caption || ""}\n`;
+    const postBytes = enc.encode(postText);
+    entries.push({
+      name: "post.txt", size: postBytes.length,
+      crc: crcUpdate(0, postBytes), inline: postBytes,
+    });
+    job.files.forEach((f, i) => {
+      // Fallback level 5+: real deflate compression (method 8) —
+      // Bale content-scans stored ZIPs and rejects e.g. an .apk
+      // entry even renamed; a normally compressed archive is the
+      // standard packaging it accepts for other zips.
+      const deflated = (job.docFallback || 0) >= 5 && job.deflated
+        && job.deflated[i] !== undefined;
+      const encrypted = (job.docFallback || 0) >= 8 && job.encrypted;
+      entries.push({
+        flags: encrypted ? 0x0801 : 0x0800,
+        // Fallback level 2+: blocked inner extension renamed (.apk ->
+        // .bin, same length) after Bale permission_denied on the zip.
+        name: (job.docFallback || 0) >= 2
+          ? neutralInnerName(f.fileName || `file_${i + 1}`)
+          : (f.fileName || `file_${i + 1}`),
+        size: encrypted ? f.size + 12
+          : deflated ? job.deflated[i] : f.size,
+        uncompSize: f.size,
+        method: encrypted ? 0 : deflated ? 8 : 0,
+        crc: f.crc >>> 0,
+        fileIdx: i,
+        rawFileIdx: encrypted ? 200 + i : deflated ? 100 + i : null,
+      });
+    });
+    // Dedupe names.
+    const seenNames = new Map();
+    for (const e of entries) {
+      const count = seenNames.get(e.name) || 0;
+      seenNames.set(e.name, count + 1);
+      if (count) {
+        const dot = e.name.lastIndexOf(".");
+        e.name = dot > 0 ? `${e.name.slice(0, dot)}_${count}${e.name.slice(dot)}` : `${e.name}_${count}`;
+      }
+    }
+    const segments = [];
+    let offset = 0;
+    const central = [];
+    for (const e of entries) {
+      const nameBytes = enc.encode(e.name);
+      const local = new DataView(new ArrayBuffer(30));
+      local.setUint32(0, 0x04034b50, true);
+      local.setUint16(4, 20, true);
+      local.setUint16(6, e.flags || 0x0800, true); // UTF-8 names
+      local.setUint16(8, e.method || 0, true); // stored or deflate
+      local.setUint32(14, e.crc, true);
+      local.setUint32(18, e.size, true);
+      local.setUint32(22, e.uncompSize || e.size, true);
+      local.setUint16(26, nameBytes.length, true);
+      segments.push({ start: offset, data: new Uint8Array(local.buffer) });
+      offset += 30;
+      segments.push({ start: offset, data: nameBytes });
+      offset += nameBytes.length;
+      e.localOffset = offset - 30 - nameBytes.length;
+      if (e.inline) segments.push({ start: offset, data: e.inline });
+      else segments.push({ start: offset, fileIdx: e.fileIdx,
+        rawFileIdx: e.rawFileIdx, size: e.size });
+      offset += e.size;
+      central.push({ e, nameBytes });
+    }
+    const centralStart = offset;
+    for (const { e, nameBytes } of central) {
+      const cd = new DataView(new ArrayBuffer(46));
+      cd.setUint32(0, 0x02014b50, true);
+      cd.setUint16(4, 20, true);
+      cd.setUint16(6, 20, true);
+      cd.setUint16(8, e.flags || 0x0800, true);
+      cd.setUint16(10, e.method || 0, true);
+      cd.setUint32(16, e.crc, true);
+      cd.setUint32(20, e.size, true);
+      cd.setUint32(24, e.uncompSize || e.size, true);
+      cd.setUint16(28, nameBytes.length, true);
+      cd.setUint32(42, e.localOffset, true);
+      segments.push({ start: offset, data: new Uint8Array(cd.buffer) });
+      offset += 46;
+      segments.push({ start: offset, data: nameBytes });
+      offset += nameBytes.length;
+    }
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, entries.length, true);
+    end.setUint16(10, entries.length, true);
+    end.setUint32(12, offset - centralStart, true);
+    end.setUint32(16, centralStart, true);
+    segments.push({ start: offset, data: new Uint8Array(end.buffer) });
+    offset += 22;
+    return { segments, total: offset };
+  }
+
+  zipPartBytes(job, partIdx) {
+    const { segments, total } = this.zipSegments(job);
+    const partSize = job.partSize || PART;
+    const start = partIdx * partSize;
+    const end = Math.min(total, start + partSize);
+    const parts = [];
+    for (const seg of segments) {
+      const segSize = seg.data ? seg.data.length : seg.size;
+      const segEnd = seg.start + segSize;
+      const from = Math.max(start, seg.start);
+      const to = Math.min(end, segEnd);
+      if (from >= to) continue;
+      if (seg.data) parts.push(seg.data.subarray(from - seg.start, to - seg.start));
+      else if (seg.rawFileIdx !== null && seg.rawFileIdx !== undefined) {
+        parts.push(this.readRangeRaw(job, seg.rawFileIdx,
+          from - seg.start, to - seg.start, ROW_NEW));
+      } else {
+        parts.push(this.readRange(job, seg.fileIdx, from - seg.start, to - seg.start));
+      }
+    }
+    return { parts, total, partCount: Math.ceil(total / partSize) };
+  }
+
+  captionFor(job, extra = "") {
+    const head = this.headerFor(job);
+    const prefix = (job.template && job.template.captionPrefix) || "";
+    const roundNote = (job.files || []).some((f) => f.round)
+      ? "🎥 ویدیومسیج" : "";
+    const body = [prefix,
+      job.captionShort !== undefined ? job.captionShort : job.caption,
+      replyLinkLine(this.replyLinkFor(job)),
+      roundNote, extra]
+      .filter(Boolean).join("\n");
+    const full = body ? `${head}\n\n${body}` : head;
+    if (full.length <= 1024) return full;
+    // Preserve expanded link lines; truncate the rest around them.
+    const lines = full.split("\n");
+    const linkLines = lines.filter((l) =>
+      l.startsWith("🔗 ") || l.startsWith("↩️ "));
+    const other = lines.filter((l) =>
+      !l.startsWith("🔗 ") && !l.startsWith("↩️ ")).join("\n");
+    const linksText = linkLines.join("\n");
+    const room = 1024 - linksText.length - 2;
+    if (room > 40) return `${trunc(other, room)}\n${linksText}`;
+    return trunc(full, 1024);
+  }
+
+  async uploadOneStep(job) {
+    if (job.mode === "text" || job.mode === "special") {
+      if (!job.headSent) {
+        const prefix = (job.template && job.template.captionPrefix) || "";
+        const full = `<b>${esc(this.headerFor(job))}</b>`
+          + (prefix ? `\n${esc(prefix)}` : "")
+          + (job.caption ? `\n\n${esc(job.caption)}` : "")
+          + (this.replyLinkFor(job)
+            ? `\n${esc(replyLinkLine(this.replyLinkFor(job)))}` : "");
+        const chunks = [];
+        for (let i = 0; i < full.length; i += 3800) chunks.push(full.slice(i, i + 3800));
+        const result = await this.baleSend(chunks[job.textIdx] || chunks[0],
+          job.textIdx >= chunks.length - 1 ? this.deleteButton(job) : null);
+        await this.recordDelivery(job, "sendMessage", result);
+        job.textIdx++;
+        if (job.textIdx < chunks.length) { await this.saveJob(job); return false; }
+        job.headSent = true;
+        await this.saveJob(job);
+        if (job.mode === "text") { await this.completeJob(job); return true; }
+        return false;
+      }
+      // Native special messages (poll/location/venue/contact/dice),
+      // one per step; permanent rejection -> readable text fallback.
+      const special = (job.specials || [])[job.specialIdx || 0];
+      if (!special) { await this.completeJob(job); return true; }
+      const sp = specialPayload(special, true);
+      const method = sp ? sp.method : "sendMessage";
+      const payload = sp ? sp.payload
+        : { text: esc(specialFallbackText(special) || "پیام ویژه") };
+      try {
+        const result = await this.bale(method, {
+          chat_id: this.adminId(), ...payload,
+        });
+        await this.recordDelivery(job, method, result);
+      } catch (err) {
+        if (classifyBaleError(err) === "transient") throw err;
+        console.error("channel special rejected, text fallback", method,
+          String((err && err.message) || err).slice(0, 140));
+        const result = await this.baleSend(esc(specialFallbackText(special)));
+        await this.recordDelivery(job, "sendMessage(special-fallback)", result);
+      }
+      job.specialIdx = (job.specialIdx || 0) + 1;
+      if (job.specialIdx >= (job.specials || []).length) {
+        await this.completeJob(job);
+        return true;
+      }
+      await this.saveJob(job);
+      return false;
+    }
+    if (job.mode === "zip") {
+      const fb = job.docFallback || 0;
+      if (fb >= 5 && fb < 8 && !job.deflated) await this.prepareDeflated(job);
+      if (fb >= 8 && !job.encrypted) await this.prepareEncrypted(job);
+      const { parts, partCount } = this.zipPartBytes(job, job.partIdx);
+      const partTag = `part${String(job.partIdx + 1).padStart(3, "0")}`;
+      // Fallback ladder after Bale permission_denied (see
+      // isBalePermissionDenied): 1 neutral ASCII .zip name +
+      // octet-stream, 2 blocked inner extension renamed, 3 outer
+      // .txt name, 4 smaller 5MB parts, 5 deflate-compressed zip
+      // (Bale content-scans stored entries), 6 compressed + .txt
+      // outer name, 7 direct renamed parts. Levels 1-3 keep the
+      // same bytes, so parts already sent stay valid.
+      let name, mime = "application/zip";
+      if (fb === 0) {
+        const base = `${job.title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60) || "post"}_${(job.messages[0] && job.messages[0].id) || job.id}.zip`;
+        name = partCount > 1 ? `${base}.${partTag}` : base;
+      } else if (fb <= 2 || fb === 5 || fb >= 8) {
+        name = partCount > 1
+          ? `post_${(job.messages[0] && job.messages[0].id) || job.id}.${partTag}.zip`
+          : `post_${(job.messages[0] && job.messages[0].id) || job.id}.zip`;
+        mime = "application/octet-stream";
+      } else {
+        name = partCount > 1
+          ? `post_${(job.messages[0] && job.messages[0].id) || job.id}.${partTag}.txt`
+          : `post_${(job.messages[0] && job.messages[0].id) || job.id}.txt`;
+        mime = "text/plain";
+      }
+      const form = new FormData();
+      form.append("chat_id", this.adminId());
+      form.append("document", new Blob(parts, { type: mime }), name);
+      if (job.partIdx === 0) {
+        const notes = [];
+        if (partCount > 1) notes.push(`📦 فایل زیپ در ${partCount} بخش ارسال می‌شود.`);
+        if (fb >= 2) {
+          const renamed = (job.files || [])
+            .filter((f) => neutralInnerName(f.fileName || "") !== (f.fileName || ""))
+            .map((f) => `${f.fileName} ← ${neutralInnerName(f.fileName)}`);
+          if (renamed.length) {
+            notes.push(`⚠️ بله فایل اصلی را رد کرد؛ نام داخل زیپ تغییر کرد (${renamed.join("، ")}). بعد از استخراج، پسوند را به حالت اول برگردان.`);
+          }
+        }
+        if (fb >= 8) {
+          notes.push("🔐 زیپ رمزدار است؛ رمز: 1234");
+        }
+        if (fb === 3 || fb === 4 || fb === 6) {
+          notes.push("⚠️ پسوند بخش‌ها .txt است؛ بعد از دانلود همه بخش‌ها، آن‌ها را به هم بچسبان و پسوند فایل نهایی را .zip کن.");
+        }
+        form.append("caption", this.captionFor(job, notes.join("\n")));
+      }
+      if (job.partIdx >= partCount - 1 && this.deleteButton(job)) {
+        form.append("reply_markup", JSON.stringify(this.deleteButton(job)));
+      }
+      let result;
+      try {
+        result = await this.bale("sendDocument", null, form);
+      } catch (err) {
+        if (isBalePermissionDenied(err) && fb < 8) {
+          job.docFallback = fb + 1;
+          if (job.docFallback === 4) {
+            // Re-splitting changes boundaries: restart parts; the
+            // caption on the new part 1 explains the re-send.
+            job.partIdx = 0;
+            job.partSize = 5 * 1024 * 1024;
+          } else if (job.docFallback === 5) {
+            job.partIdx = 0;
+            delete job.partSize;
+          } else if (job.docFallback === 7) {
+            // Direct renamed parts (.bin, then .txt via direct ladder).
+            job.mode = "direct";
+            job.docFallback = 2;
+            job.fileIdx = 0;
+            job.partIdx = 0;
+            delete job.partSize;
+          } else if (job.docFallback >= 8) {
+            job.partIdx = 0;
+            delete job.partSize;
+          }
+          console.error("bale zip permission_denied, fallback level",
+            job.docFallback, "part", job.partIdx);
+          await this.saveJob(job);
+          return false; // upload burst retries same part, new packaging
+        }
+        throw err;
+      }
+      await this.recordDelivery(job, `sendDocument(zip${fb ? `-fb${fb}` : ""})`, result);
+      job.partIdx++;
+      if (job.partIdx >= partCount) return this.completeJob(job);
+      await this.saveJob(job);
+      return false;
+    }
+    // direct / sticker mode
+    const files = job.files;
+    const album = !job.albumFallback && files.length > 1 &&
+      files.every((f) => !f.sticker && (f.kind === "photo" || f.kind === "video" || f.isVideo)) &&
+      files.every((f) => f.size <= PART);
+    if (album && !job.partIdx) {
+      const form = new FormData();
+      form.append("chat_id", this.adminId());
+      const media = files.map((f, i) => {
+        const data = this.readRange(job, i, 0, f.size);
+        form.append(`file${i}`, new Blob([data], { type: f.mime || "application/octet-stream" }), f.fileName);
+        return {
+          type: f.kind === "photo" ? "photo" : "video",
+          media: `attach://file${i}`,
+          ...(i === 0 ? { caption: this.captionFor(job) } : {}),
+        };
+      });
+      form.append("media", JSON.stringify(media));
+      let result;
+      try {
+        result = await this.bale("sendMediaGroup", null, form);
+      } catch (err) {
+        if (classifyBaleError(err) === "transient") throw err;
+        // Album rejected (e.g. permission_denied): send files one by
+        // one through the direct path instead of parking the post.
+        console.error("bale album rejected, direct fallback",
+          String((err && err.message) || err).slice(0, 140));
+        job.albumFallback = true;
+        await this.saveJob(job);
+        return false;
+      }
+      await this.recordDelivery(job, "sendMediaGroup", result);
+      job.needsDeleteFollowup = true;
+      return this.finishUpload(job);
+    }
+    if ((job.fileIdx || 0) >= files.length) { job.fileIdx = 0; job.partIdx = 0; }
+    const file = files[job.fileIdx || 0];
+    if (!file) { await this.deleteJob(job); return true; }
+    const partCount = file.sticker ? 1 : Math.max(1, Math.ceil(file.size / PART));
+    const start = job.partIdx * PART;
+    const end = Math.min(file.size, start + PART);
+    const data = this.readRange(job, job.fileIdx || 0, start, end);
+    // Upload attempts in preference order. Stickers go as stickers;
+    // old-relay evidence: Bale sendSticker accepts static webp and
+    // animated tgs, but rejects video webm with HTTP 500 while
+    // sendAnimation accepts the identical file and plays it animated.
+    // We still try sendSticker first for webm and fall back on any
+    // Bale rejection, so the sticker arrives either way.
+    const attempts = [];
+    if (file.sticker) {
+      attempts.push({ method: "sendSticker", field: "sticker",
+        label: `sendSticker(${file.stickerKind || "static"})` });
+      if (file.stickerKind === "video" || file.stickerKind === "animated") {
+        attempts.push({ method: "sendAnimation", field: "animation",
+          label: `sendAnimation(sticker-${file.stickerKind})` });
+      }
+      attempts.push({ method: "sendDocument", field: "document",
+        label: `sendDocument(sticker-${file.stickerKind || "static"})` });
+    } else {
+      let method = "sendDocument", field = "document";
+      const extra = {};
+      if (partCount === 1 && file.kind === "photo") { method = "sendPhoto"; field = "photo"; }
+      else if (partCount === 1 && file.isVideo) {
+        method = "sendVideo"; field = "video";
+        extra.supports_streaming = "true";
+        if (file.duration) extra.duration = String(Math.round(file.duration));
+        if (file.w) extra.width = String(file.w);
+        if (file.h) extra.height = String(file.h);
+      } else if (partCount === 1 && file.voice) {
+        method = "sendVoice"; field = "voice";
+        if (file.duration) extra.duration = String(Math.round(file.duration));
+      }
+      else if (partCount === 1 && (file.mime || "").startsWith("audio/")) {
+        method = "sendAudio"; field = "audio";
+        if (file.duration) extra.duration = String(Math.round(file.duration));
+        if (file.title) extra.title = file.title;
+        if (file.performer) extra.performer = file.performer;
+      }
+      // Permission-denied fallback ladder (job.docFallback): 1 neutral
+      // name, 2 sendDocument neutral .bin, 3 sendDocument neutral .txt.
+      const fb = job.docFallback || 0;
+      if (fb >= 2) { method = "sendDocument"; field = "document"; }
+      attempts.push({ method, field,
+        label: fb ? `${method}(fb${fb})` : method, extra: fb >= 2 ? {} : extra });
+    }
+    const fb = job.docFallback || 0;
+    const partTag = `part${String(job.partIdx + 1).padStart(3, "0")}`;
+    const neutralBase = `file_${file.msgId || (job.messages[0] && job.messages[0].id) || job.id}_${job.fileIdx || 0}`;
+    const name = fb === 0
+      ? (partCount > 1 ? `${file.fileName}.${partTag}` : file.fileName)
+      : fb === 1
+        ? (partCount > 1 ? `${neutralBase}.${partTag}.bin` : `${neutralBase}.bin`)
+        : fb === 2
+          ? (partCount > 1 ? `${neutralBase}.${partTag}.bin` : `${neutralBase}.bin`)
+          : (partCount > 1 ? `${neutralBase}.${partTag}.txt` : `${neutralBase}.txt`);
+    const blobMime = fb >= 1
+      ? (fb >= 3 ? "text/plain" : "application/octet-stream")
+      : (file.mime || "application/octet-stream");
+    let result = null, usedLabel = null, lastErr = null;
+    for (const attempt of attempts) {
+      const form = new FormData();
+      form.append("chat_id", this.adminId());
+      for (const [k, v] of Object.entries(attempt.extra || {})) form.append(k, v);
+      if (attempt.method === "sendSticker" && file.stickerAlt) {
+        form.append("emoji", file.stickerAlt);
+      }
+      form.append(attempt.field,
+        new Blob([data], { type: file.sticker ? (file.mime || "application/octet-stream") : blobMime }), name);
+      // Caption rides on the first file, except sticker jobs where
+      // attribution follows as a text message (sendSticker: no caption).
+      if (!job.hasSticker && (job.fileIdx || 0) === 0 && job.partIdx === 0) {
+        const notes = [];
+        if (partCount > 1) notes.push(`📦 فایل در ${partCount} بخش ارسال می‌شود.`);
+        if (fb >= 1) notes.push(`⚠️ بله فایل «${file.fileName}» را با نام اصلی رد کرد؛ با نام جایگزین ارسال شد.`);
+        form.append("caption", this.captionFor(job, notes.join("\n")));
+      }
+      // 🗑 on the last part of the last file (sticker jobs carry it on
+      // the follow-up title message instead).
+      if (!job.hasSticker && (job.fileIdx || 0) >= files.length - 1
+          && job.partIdx >= partCount - 1 && this.deleteButton(job)) {
+        form.append("reply_markup", JSON.stringify(this.deleteButton(job)));
+      }
+      try {
+        result = await this.bale(attempt.method, null, form);
+        usedLabel = attempt.label;
+        break;
+      } catch (err) {
+        lastErr = err;
+        console.error("bale upload attempt failed", attempt.label,
+          String((err && err.message) || err).slice(0, 160));
+        // Permission-denied: advance the packaging fallback ladder
+        // and retry the same part in the next upload step instead
+        // of burning permanent attempts toward parking.
+        if (attempt === attempts[attempts.length - 1]
+            && isBalePermissionDenied(err) && !file.sticker
+            && (job.docFallback || 0) < 4) {
+          job.docFallback = (job.docFallback || 0) + 1;
+          if (job.docFallback >= 4) {
+            // Every plain packaging refused: encrypted ZIP (password
+            // in caption) — Bale scan cannot read inside.
+            job.mode = "zip";
+            job.docFallback = 8;
+            job.fileIdx = 0;
+            job.partIdx = 0;
+            delete job.partSize;
+          }
+          console.error("bale direct permission_denied, fallback level",
+            job.docFallback);
+          await this.saveJob(job);
+          return false;
+        }
+        // Only sticker fallbacks continue; a transient Bale outage on
+        // the last attempt propagates so the job stays queued.
+        if (attempt === attempts[attempts.length - 1]) throw err;
+      }
+    }
+    await this.recordDelivery(job, usedLabel, result);
+    job.partIdx++;
+    if (job.partIdx >= partCount) { job.partIdx = 0; job.fileIdx = (job.fileIdx || 0) + 1; }
+    if ((job.fileIdx || 0) >= files.length) return this.finishUpload(job);
+    await this.saveJob(job);
+    return false;
+  }
+  // Files done: if the post also carried a special (poll etc.), send
+  // it next as its own step before completing/fanning out.
+  async finishUpload(job) {
+    if ((job.specials || []).length
+        && (job.specialIdx || 0) < job.specials.length
+        && job.mode !== "special") {
+      job.mode = "special";
+      job.headSent = true; // caption already rode on the file
+      await this.saveJob(job);
+      return false;
+    }
+    return this.completeJob(job);
+  }
+
+  // Upload parts back-to-back for one burst instead of one part per
+  // alarm tick; progress is saved after every confirmed part, so an
+  // interrupted burst resumes at the next unsent part.
+  async uploadStep(job) {
+    const deadline = Date.now() + UPLOAD_BURST_MS;
+    for (;;) {
+      const done = await this.uploadOneStep(job);
+      if (done || Date.now() >= deadline) return;
+    }
+  }
+
+  async processJobStep(job) {
+    if (this.processingJobs.has(job.id)) return;
+    this.processingJobs.add(job.id);
+    try {
+      if (job.kind === "group-relay") {
+        if (job.stage === "relay-download") await this.relayDownloadStep(job);
+        else await this.relayUploadStep(job);
+      }
+      else if (job.kind === "fanout") await this.fanoutStep(job);
+      else if (job.stage === "prepare") await this.prepareJob(job);
+      else if (job.stage === "download") await this.downloadStep(job);
+      else if (job.stage === "upload") await this.uploadStep(job);
+      job.baleAttempts = 0;
+    } catch (err) {
+      job.error = String((err && err.message) || err).slice(0, 200);
+      const baleClass = classifyBaleError(err);
+      const tgClass = classifyTgError(err);
+      const flood = /FLOOD_WAIT_(\d+)|retry after (\d+)/i.exec(job.error);
+      const telegramTransient = /FLOOD_WAIT|transport closed|websocket|timeout/i.test(job.error);
+      console.error("job step failed", job.id, job.stage, job.mode || "-",
+        baleClass || (telegramTransient ? "telegram-transient" : "other"), job.error);
+      await this.ctx.storage.put("last-job-error", {
+        at: Date.now(), jobId: job.id, stage: job.stage, mode: job.mode || null,
+        attempts: job.attempts || 0, baleAttempts: job.baleAttempts || 0,
+        error: job.error,
+        channelId: String(job.channelId), msgIds: job.messages.map((m) => m.id),
+      });
+      if (baleClass === "transient") {
+        // Bale outage: the post stays in queue indefinitely, downloaded
+        // chunks and part progress preserved, until Bale recovers.
+        job.baleAttempts = (job.baleAttempts || 0) + 1;
+        const retryMs = err.baleRetryAfter
+          ? (Number(err.baleRetryAfter) + 1) * 1000
+          : baleBackoffMs(job.baleAttempts - 1);
+        job.readyAt = Date.now() + retryMs;
+        await this.noteBaleOutage(job, err);
+        // Head-of-line gate: later uploads wait too, preserving order
+        // and not hammering a down Bale; monitoring/downloads continue.
+        await this.ctx.storage.put("bale-down-until", job.readyAt);
+        await this.saveJob(job);
+        return;
+      }
+      if (tgClass === "transient") {
+        // Telegram Bot API outage/429: same indefinite queueing as Bale.
+        job.tgAttempts = (job.tgAttempts || 0) + 1;
+        job.readyAt = Date.now() + (err.tgRetryAfter
+          ? (Number(err.tgRetryAfter) + 1) * 1000
+          : baleBackoffMs(job.tgAttempts - 1));
+        await this.saveJob(job);
+        return;
+      }
+      if (baleClass === "permanent" || tgClass === "permanent") {
+        job.attempts = (job.attempts || 0) + 1;
+        if (job.attempts >= BALE_PERMANENT_MAX_ATTEMPTS) {
+          await this.parkJob(job, err);
+          return;
+        }
+        job.readyAt = Date.now() + 30_000 * job.attempts;
+        await this.saveJob(job);
+        return;
+      }
+      if (/transport error 404/.test(job.error) && job.stage === "download") {
+        // Cross-DC auth recovery (invalidate + fresh reference) runs
+        // inside downloadStep; give it several job-level rounds with
+        // backoff before parking, instead of 5 quick permanent tries.
+        job.transientAttempts = (job.transientAttempts || 0) + 1;
+        if (job.transientAttempts > 10) { await this.parkJob(job, err); return; }
+        job.readyAt = Date.now()
+          + Math.min(300_000, 10_000 * 2 ** Math.min(job.transientAttempts, 5));
+        await this.saveJob(job);
+        return;
+      }
+      if (telegramTransient) {
+        job.transientAttempts = (job.transientAttempts || 0) + 1;
+        job.readyAt = Date.now() + (flood
+          ? (Number(flood[1] || flood[2]) + 1) * 1000
+          : Math.min(300_000, 5_000 * 2 ** Math.min(job.transientAttempts, 6)));
+        await this.saveJob(job);
+        return;
+      }
+      job.attempts = (job.attempts || 0) + 1;
+      if (job.attempts >= 5) {
+        await this.parkJob(job, err);
+      } else {
+        job.readyAt = Date.now() + 30_000 * job.attempts;
+        await this.saveJob(job);
+      }
+    } finally {
+      this.processingJobs.delete(job.id);
+    }
+  }
+
+  // Permanent failure: park with a durable record (never silently
+  // dropped, never blocks the queue), warn admin, free temp chunks.
+  async parkJob(job, err) {
+    await this.ctx.storage.put(`parked:${job.id}`, {
+      at: Date.now(), jobId: job.id, channelId: String(job.channelId),
+      title: job.title, msgIds: job.messages.map((m) => m.id),
+      stage: job.stage, mode: job.mode || null,
+      attempts: job.attempts || 0,
+      error: String((err && err.message) || err).slice(0, 200),
+    });
+    console.error("job parked", job.id, job.error);
+    const fbNote = /permission_denied|forbidden/i.test(job.error || "")
+      ? " (همه بسته‌بندی‌های جایگزین بله هم امتحان شد و رد شد)" : "";
+    await this.warn(`ارسال پست کانال «${job.title}» به‌علت خطای دائمی متوقف و ثبت شد: ${job.error}${fbNote}`);
+    await this.deleteJob(job);
+  }
+
+  // Requeue the latest post of each locked channel that has no confirmed
+  // Bale delivery record and is not already queued. Bounded: one post
+  // (or one album) per locked channel, never history.
+  // Requeue parked posts that were never delivered (e.g. Bale
+  // permission_denied before the encrypted-zip fallback existed).
+  async recoverParked() {
+    const map = await this.ctx.storage.list({ prefix: "parked:" });
+    const channels = await this.channels();
+    let enqueued = 0;
+    for (const [key, rec] of map.entries()) {
+      if (!rec || !rec.msgIds || !rec.msgIds.length) continue;
+      const ch = channels.find((c) => String(c.id) === String(rec.channelId));
+      if (!ch || !ch.accessHash) continue;
+      const pending = [];
+      for (const id of rec.msgIds) {
+        if (await this.get(`delivered:${ch.id}:${id}`, null)) continue;
+        pending.push(id);
+      }
+      if (!pending.length) {
+        await this.ctx.storage.delete(key);
+        continue;
+      }
+      try {
+        const messages = await this.rpc(
+          encodeGetChannelMessages(ch.id, ch.accessHash, pending),
+          { decode: parseChannelMessages });
+        const real = messages.filter((m) => m && m.id)
+          .sort((a, b) => a.id - b.id);
+        if (!real.length) continue;
+        await this.enqueue({
+          channelId: ch.id, title: ch.title,
+          username: ch.username || null, messages: real,
+          forceEncrypted: /permission_denied|forbidden/i
+            .test(rec.error || ""),
+          readyAt: Date.now(),
+        });
+        await this.ctx.storage.delete(key);
+        enqueued++;
+        console.log("parked recovered", ch.id, pending.join(","));
+      } catch (err) {
+        console.error("parked recovery failed", ch.id,
+          String((err && err.message) || err).slice(0, 140));
+      }
+    }
+    if (enqueued) {
+      await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+    }
+    return { enqueued };
+  }
+
+  async redeliverLatest() {
+    const channels = (await this.channels()).filter((c) => c.locked);
+    const jobs = await this.listJobs();
+    const queued = new Set(jobs.flatMap((j) =>
+      j.messages.map((m) => `${j.channelId}:${m.id}`)));
+    let enqueued = 0;
+    for (const ch of channels) {
+      const messages = await this.rpc(
+        encodeGetChannelHistory(ch.id, ch.accessHash, 10),
+        { decode: parseChannelHistory });
+      const real = messages.filter((m) => m && m.id);
+      if (!real.length) continue;
+      const latest = real.reduce((a, b) => (b.id > a.id ? b : a));
+      const group = latest.groupedId
+        ? real.filter((m) => m.groupedId === latest.groupedId)
+        : [latest];
+      group.sort((a, b) => a.id - b.id);
+      const pending = [];
+      for (const m of group) {
+        const key = `${ch.id}:${m.id}`;
+        if (queued.has(key)) continue;
+        if (await this.get(`delivered:${key}`, null)) continue;
+        pending.push(m);
+      }
+      if (!pending.length) continue;
+      await this.enqueue({
+        channelId: ch.id, title: ch.title, username: ch.username || null, messages: pending,
+        readyAt: Date.now(),
+      });
+      enqueued++;
+      console.log("redeliver enqueued", ch.id, pending.map((m) => m.id).join(","));
+    }
+    if (enqueued) await this.ctx.storage.setAlarm(Date.now() + 1000);
+    return { locked: channels.length, enqueued };
+  }
+
+  // Bounded recovery of specific messages of one locked channel
+  // (e.g. posts that crashed the parser before a fix). Dedupe by
+  // delivery record + queue; each message its own job, oldest first.
+  async recoverMessages(channelId, msgIds) {
+    const channels = await this.channels();
+    const ch = channels.find((c) => String(c.id) === String(channelId));
+    if (!ch) return { ok: false, error: "channel not found" };
+    if (!ch.locked) return { ok: false, error: "channel not locked" };
+    const ids = [...new Set((msgIds || []).map(Number).filter((n) => n > 0))]
+      .sort((a, b) => a - b);
+    const jobs = await this.listJobs();
+    const queued = new Set(jobs.flatMap((j) =>
+      j.messages.map((m) => `${j.channelId}:${m.id}`)));
+    const messages = await this.rpc(
+      encodeGetChannelMessages(ch.id, ch.accessHash, ids),
+      { decode: parseChannelMessages });
+    const byId = new Map(messages.filter((m) => m && m.id).map((m) => [m.id, m]));
+    const enqueued = [], skipped = [];
+    for (const id of ids) {
+      const m = byId.get(id);
+      if (!m) { skipped.push({ id, reason: "not found" }); continue; }
+      if (queued.has(`${ch.id}:${id}`)) { skipped.push({ id, reason: "queued" }); continue; }
+      if (await this.get(`delivered:${ch.id}:${id}`, null)) {
+        skipped.push({ id, reason: "delivered" }); continue;
+      }
+      await this.enqueue({ channelId: ch.id, title: ch.title, username: ch.username || null, messages: [m] });
+      this.markSeen(ch.id, id);
+      enqueued.push(id);
+      console.log("recover enqueued", ch.id, id,
+        m.media && m.media.sticker ? `sticker-${m.media.stickerKind}` : (m.media && m.media.kind) || "text");
+    }
+    if (enqueued.length) await this.ctx.storage.setAlarm(Date.now() + 1000);
+    return { ok: true, enqueued, skipped };
+  }
+
+  // ---------- add channel/group by name + auto-join ----------
+  async addChannelByInput(text) {
+    const parsed = parseAddChannelInput(text);
+    if (!parsed) {
+      return { ok: false,
+        error: "ورودی معتبر نیست؛ یوزرنیم، لینک t.me یا شناسه عددی بفرست." };
+    }
+    try {
+      const channels = await this.channels();
+      let found = null;
+      if (parsed.kind === "invite") {
+        const res = await this.rpc(encodeImportChatInvite(parsed.value),
+          { decode: parseUpdates });
+        found = (res && res.channels && res.channels[0]) || null;
+        if (!found) return { ok: false, error: "عضویت با لینک دعوت انجام نشد." };
+      } else if (parsed.kind === "id") {
+        const rawId = parsed.value.replace(/^-100/, "");
+        found = channels.find((c) => String(c.id) === rawId) || null;
+        if (!found) {
+          // Not a member yet: exhaust MTProto options by numeric id —
+          // channels.getChannels with zero hash, then joinChannel with
+          // whatever hash that returned (or zero; public channels
+          // sometimes accept it). Only if Telegram refuses all of
+          // these do we ask for a username/invite link.
+          try {
+            const res = await this.rpc(encodeGetChannels(rawId, 0),
+              { decode: parseChats });
+            found = (res.channels || []).find(
+              (c) => String(c.id) === rawId) || (res.channels || [])[0] || null;
+          } catch (err) {
+            console.log("getChannels by id failed",
+              String((err && err.message) || err).slice(0, 120));
+          }
+          if (!found) {
+            found = { id: rawId, accessHash: "0", title: null,
+              username: null, kind: "channel", isGroup: false,
+              joinByIdOnly: true };
+          }
+        }
+      } else {
+        found = channels.find((c) => c.username
+          && c.username.toLowerCase() === parsed.value.toLowerCase()) || null;
+        if (!found) {
+          const resolved = await this.rpc(
+            encodeResolveUsername(parsed.value),
+            { decode: parseResolvedPeer });
+          found = (resolved.channels || []).find(
+            (c) => String(c.id) === String(resolved.peerId))
+            || (resolved.channels || [])[0] || null;
+          if (!found && resolved.peerKind === "channel" && resolved.peerId) {
+            found = { id: String(resolved.peerId), accessHash: "0",
+              title: parsed.value, username: parsed.value,
+              kind: "channel", isGroup: false };
+          }
+          if (!found) {
+            return { ok: false,
+              error: "کانال/گروه عمومی با این یوزرنیم پیدا نشد." };
+          }
+        }
+      }
+      // Auto-join (no-op error if already member is fine). For a
+      // numeric-id add where we only have a zero hash, still try:
+      // joining is the whole point when the account is not a member.
+      if (found.kind !== "chat"
+          && (String(found.accessHash || "0") !== "0" || found.joinByIdOnly
+            || parsed.kind === "id")) {
+        const joinRes = await this.rpc(
+          encodeJoinChannel(found.id, found.accessHash || 0),
+          { decode: parseUpdates }).catch((err) => {
+            if (/USER_ALREADY_PARTICIPANT|already/i
+                .test(String(err.message || ""))) return null;
+            if (found.joinByIdOnly) {
+              throw new Error("JOIN_BY_ID_FAILED:" + String(err.message || ""));
+            }
+            throw err;
+          });
+        const joined = joinRes && (joinRes.channels || []).find(
+          (c) => String(c.id) === String(found.id));
+        if (joined) {
+          found = { ...found, ...joined,
+            accessHash: joined.accessHash || found.accessHash };
+        }
+      }
+      const fresh = await this.channels();
+      let entry = fresh.find((c) => String(c.id) === String(found.id));
+      if (!entry) {
+        entry = {
+          id: String(found.id),
+          accessHash: found.accessHash ? String(found.accessHash) : null,
+          kind: found.kind || "channel", isGroup: !!found.isGroup,
+          title: found.title || parsed.value,
+          username: found.username || null,
+          locked: true, zip: false, zipConfigured: false,
+          capMB: DEFAULT_CAP_MB, pts: 0,
+        };
+        fresh.push(entry);
+      }
+      entry.locked = true;
+      if (found.title) entry.title = found.title;
+      if (found.username) entry.username = found.username;
+      if (found.accessHash && String(found.accessHash) !== "0") {
+        entry.accessHash = String(found.accessHash);
+      }
+      if (parsed.zip !== null && parsed.zip !== undefined) {
+        entry.zip = !!parsed.zip;
+        entry.zipConfigured = true;
+      }
+      if (parsed.capMB) entry.capMB = parsed.capMB;
+      await this.ctx.storage.put("channels", fresh);
+      await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+      console.log("channel added+joined", entry.id, entry.title);
+      return { ok: true, title: entry.title, id: entry.id };
+    } catch (err) {
+      const text2 = String((err && err.message) || err);
+      console.error("add channel failed", text2.slice(0, 160));
+      if (/FLOOD/.test(text2)) {
+        return { ok: false, error: "تلگرام موقتاً محدود کرده؛ کمی بعد دوباره تلاش کن." };
+      }
+      if (/INVITE_HASH_EXPIRED|INVITE_HASH_INVALID/.test(text2)) {
+        return { ok: false, error: "لینک دعوت معتبر نیست یا منقضی شده است." };
+      }
+      if (/JOIN_BY_ID_FAILED|CHANNEL_INVALID|ACCESS_HASH_INVALID|PEER_ID_INVALID/.test(text2)) {
+        return { ok: false, error: "با شناسه عددی تنها نتوانستم عضوش شوم؛ تلگرام برای عضویت یوزرنیم یا لینک لازم دارد. یوزرنیم (@name) یا لینک t.me کانال را بفرست تا خودکار عضو شوم." };
+      }
+      if (/CHANNEL_PRIVATE|USER_NOT_PARTICIPANT|CHAT_ADMIN_REQUIRED/.test(text2)) {
+        return { ok: false, error: "این کانال/گروه خصوصی است و بدون لینک دعوت نمی‌شود عضوش شد." };
+      }
+      return { ok: false, error: `افزودن ناموفق بود: ${text2.slice(0, 140)}` };
+    }
+  }
+
+  // ---------- Saved Messages ----------
+  async savedCheck() {
+    const settings = await this.settings();
+    const now = Date.now();
+    // Saved Messages monitoring is independent of channel monitoring:
+    // saved on => ~10s checks even while channel monitoring is off.
+    // Saved off => slow check only, so /start typed in Saved Messages
+    // can still turn channel monitoring on.
+    const interval = settings.savedMonitoring ? 10_000 : MONITOR_SLOW_MS;
+    if (now - (settings.savedCheckAt || 0) < interval) return;
+    settings.savedCheckAt = now;
+    await this.ctx.storage.put("settings", settings);
+    let messages;
+    try {
+      messages = await this.rpc(
+        encodeGetHistory("self", 20, 0),
+        { decode: parseChannelHistory });
+    } catch (err) {
+      console.error("saved history failed",
+        String((err && err.message) || err).slice(0, 140));
+      return;
+    }
+    const real = (messages || []).filter((m) => m && m.id)
+      .sort((a, b) => a.id - b.id);
+    if (!real.length) return;
+    const top = real[real.length - 1].id;
+    const st = await this.settings();
+    if (st.savedLastId === undefined || st.savedLastId === null) {
+      st.savedLastId = top;
+      await this.ctx.storage.put("settings", st);
+      return;
+    }
+    const sentIds = new Set((await this.get("saved-sent-ids", []))
+      .map(String));
+    const fresh = real.filter((m) => m.id > st.savedLastId);
+    st.savedLastId = Math.max(st.savedLastId, top);
+    await this.ctx.storage.put("settings", st);
+    const groups = new Map();
+    for (const m of fresh) {
+      // Turning Saved Messages on must not dump the old backlog
+      // (including a stale /start or /stop typed while it was off).
+      if (st.savedBaselineAt && m.date
+          && m.date * 1000 < st.savedBaselineAt - 2000) continue;
+      const text = (m.text || "").trim();
+      if (text === "/stop" || text === "/start") {
+        const want = text === "/start";
+        if (!!st.monitoring !== want) {
+          await this.setMonitoring(want);
+          if (!want) {
+            await this.baleSend(
+              "⏸ مانیتورینگ از Saved Messages خاموش شد.").catch(() => {});
+          }
+        }
+        continue;
+      }
+      if (!st.savedMonitoring) continue;
+      if (sentIds.has(String(m.id))) continue; // our own /send, no bounce
+      const key = m.groupedId ? `g:${m.groupedId}` : `s:${m.id}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(m);
+    }
+    for (const msgs of groups.values()) {
+      await this.enqueue({
+        channelId: "saved", title: "پیام‌های ذخیره‌شده", username: null,
+        messages: msgs, manualLink: true, shareToOthers: false,
+        manualCapMB: 500,
+        manualChannel: { zip: false, zipConfigured: true,
+          capMB: 500, shareToOthers: false },
+        readyAt: Date.now(),
+      });
+    }
+    if (groups.size) {
+      await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+    }
+  }
+
+  // ---------- /send Bale -> Saved Messages ----------
+  async sendToSaved(text, replyMsg) {
+    const randomId = () => {
+      const b = new Uint8Array(8);
+      crypto.getRandomValues(b);
+      return new DataView(b.buffer).getBigInt64(0).toString();
+    };
+    const noteSent = async (res) => {
+      const ids = res && res.messageId ? [res.messageId] : [];
+      if (ids.length) {
+        const cur = await this.get("saved-sent-ids", []);
+        await this.ctx.storage.put("saved-sent-ids",
+          [...cur.map(String), ...ids.map(String)].slice(-200));
+      }
+      return ids;
+    };
+    const file = replyMsg ? pickBotMedia(replyMsg) : null;
+    if (!file) {
+      if (!text) return { ok: false, error: "متن را بعد از /send بنویس یا روی یک فایل ریپلای کن." };
+      const res = await this.rpc(
+        encodeSendMessageSelf(text.slice(0, 4096), randomId()),
+        { decode: parseUpdates });
+      await noteSent(res);
+      return { ok: true, kind: "text" };
+    }
+    if (file.size && file.size > 500 * 1048576) {
+      return { ok: false, error: "فایل از سقف 500MB بیشتر است." };
+    }
+    const data = await this.downloadBotFile("bale2tg", file);
+    if (data.length > 500 * 1048576) {
+      return { ok: false, error: "فایل از سقف 500MB بیشتر است." };
+    }
+    const fileId = randomId();
+    const partSize = 512 * 1024;
+    const totalParts = Math.max(1, Math.ceil(data.length / partSize));
+    const big = data.length > 10 * 1048576;
+    for (let i = 0; i < totalParts; i++) {
+      const part = data.subarray(i * partSize,
+        Math.min(data.length, (i + 1) * partSize));
+      const body = big
+        ? encodeUploadSaveBigFilePart(fileId, i, totalParts, part)
+        : encodeUploadSaveFilePart(fileId, i, part);
+      await this.rpc(body, { decode: parseBool });
+    }
+    const caption = text || replyMsg.caption || "";
+    const inputFile = { id: fileId, parts: totalParts,
+      name: file.filename || "file.bin", big };
+    let inputMedia;
+    if (file.kind === "photo") {
+      inputMedia = buildInputMediaUploadedPhoto({ file: inputFile });
+    } else {
+      const attributes = [];
+      if (file.width && file.height) {
+        attributes.push(buildDocumentAttributeImageSize(
+          file.width, file.height));
+      }
+      if (file.kind === "video" || file.kind === "animation"
+          || file.kind === "video_note") {
+        attributes.push(buildDocumentAttributeVideo({
+          duration: file.duration || 0, w: file.width || 0,
+          h: file.height || 0, supportsStreaming: true,
+          roundMessage: file.kind === "video_note",
+        }));
+      }
+      if (file.kind === "audio" || file.kind === "voice") {
+        attributes.push(buildDocumentAttributeAudio({
+          duration: Math.round(file.duration || 0),
+          voice: file.kind === "voice",
+          title: file.title || null, performer: file.performer || null,
+        }));
+      }
+      inputMedia = buildInputMediaUploadedDocument({
+        file: inputFile,
+        mime: file.mime || "application/octet-stream",
+        fileName: file.filename || "file.bin", attributes,
+      });
+    }
+    const res = await this.rpc(
+      encodeSendMediaSelf(inputMedia, caption.slice(0, 1024), randomId()),
+      { decode: parseUpdates });
+    await noteSent(res);
+    return { ok: true, kind: "file", size: data.length };
+  }
+
+  // ---------- direct file link download ----------
+  async fetchDirect(url, init = {}) {
+    let current = url;
+    for (let hop = 0; hop <= 5; hop++) {
+      const v = validateDirectUrl(current);
+      if (!v.ok) throw new Error(`لینک مستقیم معتبر نیست (${v.error})`);
+      const res = await fetch(v.url, {
+        ...init, redirect: "manual",
+        headers: { "user-agent": "Mozilla/5.0", ...(init.headers || {}) },
+        signal: AbortSignal.timeout(60_000),
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const loc = res.headers.get("location");
+        await res.body?.cancel().catch(() => {});
+        if (!loc) throw new Error("سرور فایل redirect نامعتبر داد.");
+        current = new URL(loc, v.url).href;
+        continue;
+      }
+      return { res, finalUrl: v.url };
+    }
+    throw new Error("تعداد redirectهای لینک بیش از حد مجاز است.");
+  }
+  async probeDirectLink(url) {
+    const { res, finalUrl } = await this.fetchDirect(url, {
+      headers: { range: "bytes=0-0" },
+    });
+    const meta = directFileMeta(finalUrl, res.headers);
+    let size = meta.sizeBytes;
+    const cr = res.headers.get("content-range") || "";
+    const m = /\/(\d+)\s*$/.exec(cr);
+    if (m) size = Number(m[1]);
+    else if (res.status === 200 && size === null) size = null;
+    await res.body?.cancel().catch(() => {});
+    if (!res.ok && res.status !== 206) {
+      throw new Error(`سرور فایل پاسخ ${res.status} داد.`);
+    }
+    return { ...meta, sizeBytes: size, finalUrl };
+  }
+  async handleDirectLink(url) {
+    try {
+      const meta = await this.probeDirectLink(url);
+      if (meta.sizeBytes && meta.sizeBytes > 500 * 1048576) {
+        return { ok: false,
+          error: `حجم فایل ${fmtSize(meta.sizeBytes)} است و از سقف 500MB بیشتر است.` };
+      }
+      const job = await this.enqueue({
+        kind: "direct-link", directLink: true, directUrl: url,
+        directMeta: meta, channelId: "direct", title: "لینک مستقیم",
+        username: null, messages: [], shareToOthers: false,
+        manualLink: true, readyAt: Date.now(),
+      });
+      await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+      return { ok: true, jobId: job.id, meta };
+    } catch (err) {
+      return { ok: false,
+        error: String((err && err.message) || err).slice(0, 180) };
+    }
+  }
+  async downloadDirectStep(job, file, deadline) {
+    const want = Math.min(
+      (file.size || job.directMeta?.sizeBytes || 0) - file.downloaded,
+      8 * 1024 * 1024);
+    const headers = {};
+    if (file.downloaded > 0 || want > 0) {
+      headers.range = `bytes=${file.downloaded}-${file.downloaded + Math.max(0, want - 1)}`;
+    }
+    const { res } = await this.fetchDirect(job.directUrl, { headers });
+    if (!res.ok && res.status !== 206) {
+      throw new Error(`دانلود لینک مستقیم: پاسخ ${res.status}`);
+    }
+    let skip = (res.status === 200 && file.downloaded > 0)
+      ? file.downloaded : 0;
+    const reader = res.body.getReader();
+    let got = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        let data = value;
+        if (skip > 0) {
+          if (data.length <= skip) { skip -= data.length; continue; }
+          data = data.subarray(skip); skip = 0;
+        }
+        if (file.size && file.downloaded + data.length > file.size) {
+          data = data.subarray(0, file.size - file.downloaded);
+        }
+        if (data.length) {
+          this.storeChunk(job, job.fileIdx, file.downloaded, data);
+          file.crc = crcUpdate(file.crc || 0, data);
+          file.downloaded += data.length;
+          got += data.length;
+        }
+        if (file.size && file.downloaded >= file.size) break;
+        if (got >= 8 * 1024 * 1024 || Date.now() >= deadline) break;
+        if (file.downloaded > 500 * 1048576) {
+          throw new Error("حجم فایل از سقف 500MB بیشتر شد.");
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    if (!file.size) file.size = file.downloaded;
+    if (file.downloaded >= file.size) file.done = true;
+    if (!got && !file.done) throw new Error("دانلود لینک مستقیم متوقف شد.");
+    await this.saveJob(job);
+  }
+
+  // Manual post-link transfer: admin sends a t.me post link in the
+  // Bale bot (or TG bot private chat); fetch via the user session and
+  // enqueue through the normal channel pipeline (caption expansion,
+  // zip/split/stickers/specials; owner only, never fan-out). Known channels
+  // keep their zip/cap settings; unknown/manual cap is 500MB.
+  async fetchPostByLink(link) {
+    try {
+      const channels = await this.channels();
+      let ch = null;
+      if (link.channelId) {
+        ch = channels.find((c) => String(c.id) === String(link.channelId));
+        if (!ch) {
+          return { ok: false,
+            error: "این کانال خصوصی در فهرست کانال‌های اکانت نیست؛ اول با اکانت عضوش شو و لیست کانال‌ها را به‌روز کن." };
+        }
+      } else if (link.username) {
+        ch = channels.find((c) => c.username
+          && c.username.toLowerCase() === link.username.toLowerCase());
+        if (!ch) {
+          // Public channel the account is not a member of: resolve
+          // the username (cached — resolveUsername flood-limits
+          // quickly) and fetch the post with its access hash.
+          ch = await this.get(
+            `resolved-channel:${link.username.toLowerCase()}`, null);
+        }
+        if (!ch) {
+          let resolved;
+          try {
+            resolved = await this.rpc(
+              encodeResolveUsername(link.username),
+              { decode: parseResolvedPeer });
+          } catch (err) {
+            const wait = /FLOOD_WAIT_(\d+)/.exec(String(err.message || ""));
+            if (wait && Number(wait[1]) <= 65) {
+              await new Promise((r) =>
+                setTimeout(r, (Number(wait[1]) + 1) * 1000));
+              resolved = await this.rpc(
+                encodeResolveUsername(link.username),
+                { decode: parseResolvedPeer });
+            } else if (this.tgBotConfigured()) {
+              // resolveUsername flood-limited: the relay bot can
+              // still identify a public channel; try fetching the
+              // post with a zero access hash (public channels).
+              const chat = await this.tgBot("getChat",
+                { chat_id: `@${link.username}` }).catch(() => null);
+              const cid = chat && String(chat.id).replace(/^-100/, "");
+              if (!cid || !/^\d+$/.test(cid)) throw err;
+              console.log("post link resolve flood, bot getChat fallback",
+                link.username, cid);
+              ch = {
+                id: cid, accessHash: "0",
+                title: chat.title || link.username,
+                username: chat.username || link.username,
+                locked: false, zip: false, zipConfigured: true,
+                capMB: 500, pts: 0, manualOnly: true,
+                shareToOthers: false,
+              };
+              resolved = null;
+            } else throw err;
+          }
+          const found = resolved && ((resolved.channels || []).find(
+            (c) => String(c.id) === String(resolved.peerId))
+            || (resolved.channels || [])[0]);
+          if (resolved) {
+            console.log("post link resolve", link.username,
+              resolved.peerKind, resolved.peerId,
+              "channels", (resolved.channels || []).length);
+          }
+          if (!ch && !found && resolved && resolved.peerKind === "channel"
+              && resolved.peerId) {
+            // Public channel not joined: resolved chat is "min" and
+            // carries no access hash; try fetching with hash 0.
+            ch = {
+              id: String(resolved.peerId), accessHash: "0",
+              title: link.username, username: link.username,
+              locked: false, zip: false, zipConfigured: true,
+              capMB: 500, pts: 0, manualOnly: true,
+              shareToOthers: false,
+            };
+          }
+          if (!ch && !found) {
+            return { ok: false,
+              error: "کانالی با این یوزرنیم پیدا نشد." };
+          }
+          if (!ch) ch = {
+            id: String(found.id), accessHash: String(found.accessHash),
+            title: found.title || link.username,
+            username: found.username || link.username,
+            locked: false, zip: false, zipConfigured: true,
+            capMB: 500, pts: 0, manualOnly: true, shareToOthers: false,
+          };
+          if (found) await this.ctx.storage.put(
+            `resolved-channel:${link.username.toLowerCase()}`, ch);
+        }
+      }
+      if (!ch) return { ok: false, error: "لینک پست معتبر نیست." };
+      const messages = await this.rpc(
+        encodeGetChannelMessages(ch.id, ch.accessHash, [link.msgId]),
+        { decode: parseChannelMessages });
+      const main = messages.find((m) => m && m.id === link.msgId);
+      console.log("post link messages", ch.id, link.msgId,
+        messages.filter((m) => m && m.id).map((m) => m.id).join(","));
+      if (!main) {
+        return { ok: false,
+          error: "پست پیدا نشد؛ شاید حذف شده است. برای کانال خصوصی باید با اکانت عضوش باشی؛ کانال عمومی بدون عضویت هم منتقل می‌شود." };
+      }
+      let group = [main];
+      if (main.groupedId) {
+        // Album: fetch neighbors and keep the whole grouped set.
+        const ids = [];
+        for (let d = -9; d <= 9; d++) {
+          if (d && link.msgId + d > 0) ids.push(link.msgId + d);
+        }
+        const around = await this.rpc(
+          encodeGetChannelMessages(ch.id, ch.accessHash, ids),
+          { decode: parseChannelMessages }).catch(() => []);
+        group = [main, ...around.filter((m) => m && m.id
+          && m.groupedId === main.groupedId)]
+          .sort((a, b) => a.id - b.id);
+        group = [...new Map(group.map((m) => [m.id, m])).values()];
+      }
+      const known = channels.some((c) => String(c.id) === String(ch.id));
+      // Same post already queued (e.g. link sent twice quickly):
+      // reuse that job instead of creating a duplicate transfer.
+      const queued = (await this.listJobs()).find((j) =>
+        j.manualLink && String(j.channelId) === String(ch.id)
+        && j.messages.some((m) => m.id === link.msgId));
+      if (queued) {
+        return { ok: true, jobId: queued.id, count: queued.messages.length,
+          title: ch.title, duplicate: true };
+      }
+      const job = await this.enqueue({
+        channelId: ch.id, title: ch.title, username: ch.username || null,
+        messages: group, manualLink: true, shareToOthers: false,
+        manualCapMB: known ? null : 500,
+        manualChannel: known ? null : ch,
+        readyAt: Date.now(),
+      });
+      await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+      console.log("post link enqueued", job.id, ch.id,
+        group.map((m) => m.id).join(","));
+      return { ok: true, jobId: job.id, count: group.length, title: ch.title };
+    } catch (err) {
+      const text = String((err && err.message) || err);
+      console.error("post link fetch failed", text.slice(0, 160));
+      if (/USERNAME_NOT_OCCUPIED|USERNAME_INVALID/.test(text)) {
+        return { ok: false, error: "کانالی با این یوزرنیم پیدا نشد." };
+      }
+      if (/CHANNEL_PRIVATE|CHANNEL_INVALID|CHAT_ADMIN_REQUIRED|USER_NOT_PARTICIPANT/.test(text)) {
+        return { ok: false,
+          error: "اکانت به این کانال دسترسی ندارد؛ برای کانال خصوصی باید عضوش باشی." };
+      }
+      if (/FLOOD/.test(text)) {
+        return { ok: false, error: "تلگرام موقتاً محدود کرده؛ کمی بعد دوباره بفرست." };
+      }
+      return { ok: false, error: `انتقال پست ناموفق بود: ${text.slice(0, 140)}` };
+    }
+  }
+
+  // ---------- scheduler ----------
+  async tick() {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      // Relay lane first: group relay is realtime (webhook-driven), so
+      // ready relay jobs and due albums run before Bale polling, the
+      // monitor sweep and channel download/upload bursts. Immediate
+      // processing in enqueueRelay covers most messages; this drains
+      // retries and anything that queued behind an earlier lane job.
+      await this.flushRelayAlbums().catch((err) =>
+        console.error("relay album flush failed", String((err && err.message) || err)));
+      {
+        const baleDownUntil0 = await this.get("bale-down-until", 0);
+        const relayJobs = (await this.listJobs())
+          .filter((j) => j.kind === "group-relay"
+            && (j.readyAt || 0) <= Date.now()
+            && !this.processingJobs.has(j.id)
+            && !(j.direction === "tg2bale" && j.stage === "relay-upload"
+              && baleDownUntil0 > Date.now()));
+        const seenLanes = new Set();
+        const deadline = Date.now() + 8_000;
+        for (const j of relayJobs) {
+          if (Date.now() >= deadline) break;
+          if (seenLanes.has(j.channelId)) continue; // per-lane order
+          seenLanes.add(j.channelId);
+          await this.processRelayNow(j);
+        }
+      }
+      // Bale commands/callbacks via outbound polling (webhook delivery
+      // is blocked at the edge); throttled inside pollBaleUpdates.
+      await this.pollBaleUpdates().catch((err) =>
+        console.error("bale poll failed", String((err && err.message) || err)));
+      if (!(await this.get("parked-recovery-v1", false))) {
+        await this.ctx.storage.put("parked-recovery-v1", true);
+        await this.recoverParked().catch((err) =>
+          console.error("parked recovery failed",
+            String((err && err.message) || err)));
+      }
+      await this.savedCheck().catch((err) =>
+        console.error("saved check failed", String((err && err.message) || err)));
+      const [settings, channels, s, jobs, baleDownUntil, readPending] =
+        await Promise.all([
+          this.settings(), this.channels(), this.mt(), this.listJobs(),
+          this.get("bale-down-until", 0), this.get("read-pending", {})]);
+      const now = Date.now();
+      const baleDown = baleDownUntil > now;
+      // Per-channel order: an upload may not overtake an earlier
+      // unfinished job from the same channel. Other channels' small
+      // jobs may still pass a large download.
+      for (const j of jobs) {
+        if (j.stage === "pending" && (j.pendingExpiresAt || 0) <= now) {
+          console.log("pending post expired", j.id, j.title);
+          await this.deleteJob(j);
+        }
+      }
+      const blockedByEarlier = (j) => (j.stage === "upload" || j.stage === "relay-upload")
+        && jobs.some((o) => o.id < j.id && o.stage !== "pending"
+          && String(o.channelId) === String(j.channelId));
+      const readyJob = jobs
+        .filter((j) => !this.processingJobs.has(j.id))
+        .filter((j) => (j.readyAt || 0) <= now)
+        .filter((j) => !(baleDown && (j.stage === "upload"
+          || (j.stage === "relay-upload" && j.direction === "tg2bale"))))
+        .filter((j) => !blockedByEarlier(j))
+        .sort((a, b) => {
+          const rank = (j) => j.stage === "prepare" ? 0
+            : j.mode === "text" || (j.kind === "group-relay" && !(j.files || []).length) ? 1 : 2;
+          return rank(a) - rank(b)
+            || (a.totalSize || 0) - (b.totalSize || 0)
+            || a.id.localeCompare(b.id);
+        })[0];
+      const floodBlocked = (s.floodUntil || 0) > now || (s.backoffUntil || 0) > now;
+      const resyncPending = !!(settings.monitoring
+        && settings.monitoringResync);
+      const resyncAccountDone = !resyncPending
+        || !!settings.monitoringResync.accountDone;
+      const monitorDue = settings.monitoring && resyncAccountDone
+        && !floodBlocked &&
+        now >= this.nextMonitorAt(settings, channels, s);
+      const readDue = Object.values(readPending)
+        .some((v) => (v.readyAt || 0) <= now);
+      const readOverdue = Object.values(readPending)
+        .some((v) => (v.readyAt || 0) <= now - 30_000);
+      // One bounded step per invocation. Monitoring preempts a job step
+      // when due, so the 10s cadence holds even mid-download and during
+      // a Bale outage (new posts keep enqueueing while uploads wait).
+      if (resyncPending && !floodBlocked
+          && (settings.monitoringResync.nextAt || 0) <= now
+          && (!resyncAccountDone || !monitorDue)) {
+        await this.monitoringResyncStep();
+      } else if (s.slicePending && settings.monitoring && resyncAccountDone
+          && !floodBlocked) await this.monitor();
+      else if (settings.monitoring && resyncAccountDone
+          && await this.get("pending-channel-diff", [])
+        .then((p) => p.length && (p[0].readyAt || 0) <= now)) {
+        try { await this.channelDifferenceStep(); }
+        catch (err) {
+          console.error("channel diff recovery failed",
+            String(err && err.message || err));
+          // Keep the pending item for a later retry instead of dropping
+          // the recovery (and the posts behind it) on a transient error.
+          const pending = await this.get("pending-channel-diff", []);
+          if (pending.length) {
+            pending[0].readyAt = Date.now() + 60_000;
+            await this.ctx.storage.put("pending-channel-diff", pending);
+          }
+        }
+      } else if (monitorDue) await this.monitor();
+      else if (await this.get("channels-refresh", null)) {
+        await this.channelRefreshStep();
+      } else if (settings.monitoring && resyncAccountDone
+          && await this.get("pending-history-recovery", [])
+        .then((p) => p.length && (p[0].readyAt || 0) <= now)) {
+        await this.historyRecoveryStep().catch((err) =>
+          console.error("history recovery failed", String(err && err.message || err)));
+      } else if (readDue && (!readyJob || readOverdue)) {
+        await this.processReadMarks().catch((err) =>
+          console.error("read marks failed", String(err && err.message || err)));
+      } else if (readyJob) await this.processJobStep(readyJob);
+      else if (readDue) {
+        await this.processReadMarks().catch((err) =>
+          console.error("read marks failed", String(err && err.message || err)));
+      }
+    } catch (err) {
+      console.error("tick failed", String((err && err.message) || err));
+    } finally {
+      // The alarm chain must self-heal: always reschedule, even if the
+      // step above threw, or monitoring would stall until the cron.
+      try {
+        const [settings, channels, mt, after, pendingDiff, pendingHist, readPending, refresh] =
+          await Promise.all([
+            this.settings(), this.channels(), this.mt(), this.listJobs(),
+            this.get("pending-channel-diff", []),
+            this.get("pending-history-recovery", []),
+            this.get("read-pending", {}),
+            this.get("channels-refresh", null)]);
+        const now = Date.now();
+        let delay;
+        const floodBlocked = (mt.floodUntil || 0) > now || (mt.backoffUntil || 0) > now;
+        const resyncPending = !!(settings.monitoring
+          && settings.monitoringResync);
+        if (refresh) delay = 100;
+        else if (resyncPending && !floodBlocked) delay = 100;
+        else if (mt.slicePending && settings.monitoring
+            && (!resyncPending || settings.monitoringResync.accountDone)
+            && !floodBlocked) delay = 1000;
+        else if (settings.monitoring
+            && (!resyncPending || settings.monitoringResync.accountDone)
+            && ((pendingDiff.length && (pendingDiff[0].readyAt || 0) <= now)
+          || (pendingHist.length && (pendingHist[0].readyAt || 0) <= now))) delay = 1000;
+        else {
+          const monitorDelay = settings.monitoring
+            ? Math.max(1000, this.nextMonitorAt(settings, channels, mt) - now)
+            : MONITOR_SLOW_MS;
+          const resyncDelay = resyncPending
+            ? Math.max(1000, (settings.monitoringResync.nextAt || 0) - now)
+            : Infinity;
+          let jobDelay = Infinity;
+          if (after.length) {
+            const soonest = Math.min(...after.map((j) => j.readyAt || 0));
+            jobDelay = Math.max(JOB_ALARM_MS, soonest - now);
+          }
+          const readTimes = Object.values(readPending).map((v) => v.readyAt || 0);
+          const readDelay = readTimes.length
+            ? Math.max(1000, Math.min(...readTimes) - now) : Infinity;
+          // Saved-only mode (channel monitoring off, saved on) still
+          // wakes for the ~10s saved check.
+          const savedDelay = settings.savedMonitoring
+            ? Math.max(1000, (settings.savedCheckAt || 0) + 10_000 - now)
+            : Infinity;
+          // Cap idle wake-up at 5s so Bale command polling stays snappy.
+          delay = Math.min(monitorDelay, resyncDelay, jobDelay, readDelay,
+            savedDelay, 5_000);
+        }
+        await this.ctx.storage.setAlarm(now + delay);
+      } catch (err) {
+        console.error("alarm reschedule failed", String((err && err.message) || err));
+        await this.ctx.storage.setAlarm(Date.now() + MONITOR_SLOW_MS).catch(() => {});
+      }
+      this.busy = false;
+    }
+  }
+  async alarm() { await this.tick(); }
+
+  // ---------- Bale settings UI (admin only) ----------
+  mainMenu(settings, channels, routes = []) {
+    const locked = channels.filter((c) => c.locked).length;
+    const activeRoutes = routes.filter((r) => r.enabled).length;
+    return {
+      text: `🤖 <b>رله تلگرام ← بله</b>\n\n` +
+        `مانیتورینگ: ${settings.monitoring ? "🟢 روشن" : "🔴 خاموش"}\n` +
+        `کانال‌های قفل‌شده: ${locked} از ${channels.length}\n` +
+        `رله گروه‌ها: ${activeRoutes} مسیر روشن از ${routes.length}` +
+        `${this.tgBotConfigured() ? "" : " (ربات تلگرام هنوز ست نشده)"}\n\n` +
+        `از دکمه‌های زیر تنظیمات را انجام بده.`,
+      markup: { inline_keyboard: [
+        [{ text: "📋 لیست کانال‌ها", callback_data: "ch:0" }],
+        [{ text: `🔒 کانال‌های قفل‌شده (${locked})`, callback_data: "lk:0" }],
+        [{ text: `🔗 رله گروه‌ها (${routes.length})`, callback_data: "gr" }],
+        [{ text: "👥 گیرنده‌های پست کانال‌ها", callback_data: "rc" }],
+        [{ text: "✏️ قالب پیام", callback_data: "tpl" },
+         { text: "➕ افزودن کانال/گروه", callback_data: "addch" }],
+        [{ text: settings.deferMedia ? "🔘 ارسال با دکمه: روشن" : "🔘 ارسال با دکمه: خاموش",
+           callback_data: "defer" },
+         { text: settings.savedMonitoring ? "💾 پیام‌های ذخیره‌شده: روشن" : "💾 پیام‌های ذخیره‌شده: خاموش",
+           callback_data: "savedmon" }],
+        [{ text: settings.monitoring ? "⏸ توقف مانیتورینگ" : "▶️ شروع مانیتورینگ", callback_data: "mon" },
+         { text: "📊 وضعیت", callback_data: "st" }],
+        [{ text: "🔄 به‌روزرسانی لیست کانال‌ها", callback_data: "refresh" }],
+        [{ text: "❓ راهنما", callback_data: "help" }],
+      ]},
+    };
+  }
+  routesView(routes) {
+    const rows = routes.map((r, i) => [
+      { text: `${r.enabled ? "🟢" : "🔴"} ${trunc(r.tgTitle || r.tg, 18)} ←→ ${trunc(r.baleTitle || r.bale, 18)}`,
+        callback_data: `gr:t:${i}` },
+      { text: "🗑", callback_data: `gr:d:${i}` },
+    ]);
+    rows.push([{ text: "➕ افزودن مسیر", callback_data: "gr:add" }]);
+    rows.push([{ text: "🏠 منوی اصلی", callback_data: "m" }]);
+    const lines = routes.length
+      ? routes.map((r) => `• ${esc(routeLabel(r))}`).join("\n")
+      : "هنوز مسیری ساخته نشده.";
+    return {
+      text: `🔗 <b>رله گروه‌ها</b>\n\n${lines}\n\n` +
+        `ربات تلگرام: ${this.tgBotConfigured() ? "🟢 ست شده" : "🔴 هنوز ست نشده"}\n` +
+        `برای ساخت مسیر «افزودن مسیر» را بزن؛ شناسه هر گروه را با دستور /id داخل همان گروه بگیر.\n` +
+        `داخل گروه بله هم می‌توانی بفرستی: /link شناسه‌گروه‌تلگرام`,
+      markup: { inline_keyboard: rows },
+    };
+  }
+  recipientsView(recipients) {
+    const rows = recipients.map((r, i) => [
+      { text: `${r.enabled === false ? "🔴" : "🟢"} ${trunc(r.title || r.id, 26)}`,
+        callback_data: `rc:t:${i}` },
+      { text: "🗑", callback_data: `rc:d:${i}` },
+    ]);
+    rows.push([{ text: "➕ افزودن گیرنده", callback_data: "rc:add" }]);
+    rows.push([{ text: "📺 کانال‌های ارسالی به گیرنده‌ها", callback_data: "rcch:0" }]);
+    rows.push([{ text: "🏠 منوی اصلی", callback_data: "m" }]);
+    const lines = recipients.length
+      ? recipients.map((r) =>
+        `• ${r.enabled === false ? "🔴 خاموش" : "🟢 روشن"} ${esc(r.title || "")} (${esc(r.id)})`).join("\n")
+      : "گیرنده اضافه‌ای نیست؛ پست‌ها فقط برای خودت می‌آید.";
+    return {
+      text: `👥 <b>گیرنده‌های پست کانال‌ها</b>\n\n` +
+        `گیرنده اصلی: خودت (${esc(this.adminId())}) — همیشه روشن و حذف‌نشدنی.\n\n${lines}\n\n` +
+        `پست هر کانال قفل‌شده برای گیرنده‌های روشن هم کپی می‌شود (بدون آپلود دوباره فایل)، ` +
+        `مگر کانالی که در «کانال‌های ارسالی به گیرنده‌ها» خاموشش کرده باشی؛ آن فقط برای خودت می‌آید. ` +
+        `گیرنده به تنظیمات دسترسی ندارد و محتوای لینک دستی و لینک مستقیم فقط برای خودت می‌آید؛ ` +
+        `فقط /id و /start ساده برایش کار می‌کند. ` +
+        `گیرنده می‌تواند کاربر، گروه یا کانال بله باشد؛ ربات باید به آن چت دسترسی داشته باشد ` +
+        `(برای گروه/کانال، ربات را عضو/ادمین کن). شناسه هر چت را با /id داخل همان چت بگیر.`,
+      markup: { inline_keyboard: rows },
+    };
+  }
+  recipientsChannelsView(channels, page = 0) {
+    const list = channels.filter((c) => c.locked)
+      .sort((x, y) => String(x.title).localeCompare(String(y.title)));
+    const pages = Math.max(1, Math.ceil(list.length / PAGE));
+    page = Math.min(Math.max(0, page), pages - 1);
+    const rows = list.slice(page * PAGE, page * PAGE + PAGE).map((c) => [
+      { text: `${c.shareToOthers === false ? "🚫" : "🟢"} ${trunc(c.title, 32)}`,
+        callback_data: `sh:${c.id}:${page}` },
+    ]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "⬅️ قبلی", callback_data: `rcch:${page - 1}` });
+    nav.push({ text: `${page + 1}/${pages}`, callback_data: "noop" });
+    if (page < pages - 1) nav.push({ text: "بعدی ➡️", callback_data: `rcch:${page + 1}` });
+    rows.push(nav);
+    rows.push([{ text: "⬅️ برگشت به گیرنده‌ها", callback_data: "rc" }]);
+    rows.push([{ text: "🏠 منوی اصلی", callback_data: "m" }]);
+    const off = list.filter((c) => c.shareToOthers === false).length;
+    return {
+      text: `📺 <b>کانال‌های ارسالی به گیرنده‌ها</b> (${list.length} کانال قفل‌شده)\n\n` +
+        `روی هر کانال بزن تا ارسال پستش به گیرنده‌ها روشن/خاموش شود. ` +
+        `🟢 یعنی پست برای گیرنده‌ها هم می‌رود؛ 🚫 یعنی فقط برای خودت می‌آید.` +
+        (off ? `\nالان ${off} کانال فقط برای خودت می‌آید.` : "") +
+        (list.length ? "" : "\n\nهنوز کانال قفل‌شده‌ای نیست."),
+      markup: { inline_keyboard: rows },
+    };
+  }
+  templateView(tpl) {
+    const preview = renderTemplate(tpl.header, {
+      title: "کانال نمونه", username: "sample",
+      link: "https://t.me/sample/123", id: "1234567890",
+    });
+    const fwdPreview = renderTemplate(tpl.forward, {
+      title: "کانال نمونه", username: "sample",
+      link: "https://t.me/sample/123", id: "1234567890",
+    });
+    return {
+      text: `✏️ <b>قالب پیام</b>\n\n` +
+        `سربرگ پست کانال:\n<code>${esc(tpl.header)}</code>\n` +
+        `پیش‌نمایش: ${esc(preview)}\n\n` +
+        `سربرگ فوروارد در رله گروه:\n<code>${esc(tpl.forward)}</code>\n` +
+        `پیش‌نمایش: ${esc(fwdPreview)}\n\n` +
+        `پیشوند کپشن: ${tpl.captionPrefix ? `<code>${esc(tpl.captionPrefix)}</code>` : "—"}\n` +
+        `نام فرستنده در رله: ${tpl.showSender ? "🟢 نمایش" : "🔴 پنهان"}\n\n` +
+        `جای‌نگهدارها: {title} نام کانال، {username} یوزرنیم با @، ` +
+        `{link} لینک پست، {id} شناسه کانال.`,
+      markup: { inline_keyboard: [
+        [{ text: "✏️ سربرگ پست کانال", callback_data: "tpl:header" }],
+        [{ text: "✏️ سربرگ فوروارد رله", callback_data: "tpl:forward" }],
+        [{ text: "✏️ پیشوند کپشن", callback_data: "tpl:prefix" }],
+        [{ text: tpl.showSender ? "👤 نام فرستنده: نمایش" : "👤 نام فرستنده: پنهان",
+          callback_data: "tpl:sender" }],
+        [{ text: "♻️ برگشت به پیش‌فرض", callback_data: "tpl:reset" }],
+        [{ text: "🏠 منوی اصلی", callback_data: "m" }],
+      ]},
+    };
+  }
+  channelList(channels, page, onlyLocked) {
+    // Alphabetical so a channel is findable across pages (registry order
+    // is dialog order from login time, effectively random to the eye).
+    const list = (onlyLocked ? channels.filter((c) => c.locked) : [...channels])
+      .sort((a, b) => String(a.title).localeCompare(String(b.title)));
+    const pages = Math.max(1, Math.ceil(list.length / PAGE));
+    page = Math.min(Math.max(0, page), pages - 1);
+    const rows = list.slice(page * PAGE, page * PAGE + PAGE).map((c) => [
+      { text: `${c.locked ? "🔒" : "🔓"} ${trunc(c.title, 34)}${c.shareToOthers === false ? " 🚫👥" : ""}`,
+        callback_data: `t:${c.id}:${page}:${onlyLocked ? 1 : 0}` },
+      { text: "⚙️", callback_data: `s:${c.id}:${page}:${onlyLocked ? 1 : 0}` },
+    ]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "⬅️ قبلی", callback_data: `${onlyLocked ? "lk" : "ch"}:${page - 1}` });
+    nav.push({ text: `${page + 1}/${pages}`, callback_data: "noop" });
+    if (page < pages - 1) nav.push({ text: "بعدی ➡️", callback_data: `${onlyLocked ? "lk" : "ch"}:${page + 1}` });
+    rows.push(nav);
+    rows.push([{ text: "🔄 به‌روزرسانی لیست کانال‌ها", callback_data: "refresh" }]);
+    rows.push([{ text: "🏠 منوی اصلی", callback_data: "m" }]);
+    return {
+      text: onlyLocked
+        ? `🔒 <b>کانال‌های قفل‌شده</b> (${list.length})\nبرای بازکردن قفل روی اسم کانال بزن.`
+        : `📋 <b>کانال‌ها</b> (${list.length})\nبرای قفل‌کردن روی اسم کانال بزن؛ پست‌های جدید کانال قفل‌شده به همین ربات می‌آید.\nبرای پیدا کردن کانال، اسمش را همین‌جا بفرست تا جستجو کنم.`,
+      markup: { inline_keyboard: rows },
+    };
+  }
+  channelSearch(channels, query) {
+    const q = String(query || "").trim().toLowerCase();
+    const hits = channels.filter((c) => q
+      && (String(c.title).toLowerCase().includes(q)
+        || String(c.username || "").toLowerCase().includes(q)
+        || String(c.id) === q.replace(/^-100/, "")))
+      .sort((a, b) => String(a.title).localeCompare(String(b.title)))
+      .slice(0, 16);
+    const rows = hits.map((c) => [
+      { text: `${c.locked ? "🔒" : "🔓"} ${trunc(c.title, 34)}`,
+        callback_data: `t:${c.id}:0:0` },
+      { text: "⚙️", callback_data: `s:${c.id}:0:0` },
+    ]);
+    rows.push([{ text: "🔄 به‌روزرسانی لیست کانال‌ها", callback_data: "refresh" }]);
+    rows.push([{ text: "🏠 منوی اصلی", callback_data: "m" }]);
+    return {
+      text: hits.length
+        ? `🔎 <b>نتیجه جستجو</b> (${hits.length})\nبرای قفل‌کردن روی اسم کانال بزن.`
+        : `🔎 کانالی با «${esc(trunc(query, 40))}» پیدا نشد.\nاگر تازه عضوش شدی، «به‌روزرسانی لیست کانال‌ها» را بزن.`,
+      markup: { inline_keyboard: rows },
+    };
+  }
+  channelSettings(c, page, onlyLocked) {
+    const cap = c.capMB || DEFAULT_CAP_MB;
+    return {
+      text: `⚙️ <b>${esc(c.title)}</b>\n` +
+        (c.username ? `@${esc(c.username)}\n` : "") +
+        `\nوضعیت: ${c.locked ? "🔒 قفل‌شده" : "🔓 باز"}\n` +
+        `زیپ: ${this.zipEnabled(c) ? "🟢 روشن" : "🔴 خاموش"}\n` +
+        `سقف حجم هر پست: ${cap}MB`,
+      markup: { inline_keyboard: [
+        [{ text: c.locked ? "🔓 بازکردن قفل" : "🔒 قفل‌کردن", callback_data: `t:${c.id}:${page}:${onlyLocked}:s` }],
+        [{ text: this.zipEnabled(c) ? "📦 زیپ: روشن" : "📦 زیپ: خاموش", callback_data: `z:${c.id}:${page}:${onlyLocked}` }],
+        CAP_CHOICES.map((v) => ({
+          text: v === cap ? `✅ ${v}` : `${v}`,
+          callback_data: `c:${c.id}:${v}:${page}:${onlyLocked}`,
+        })),
+        [{ text: "⬅️ برگشت به لیست", callback_data: `${onlyLocked ? "lk" : "ch"}:${page}` }],
+      ]},
+    };
+  }
+  async statusText() {
+    const [settings, channels, s, jobs, lastDelivery, lastJobError] = await Promise.all([
+      this.settings(), this.channels(), this.mt(), this.listJobs(),
+      this.get("last-delivery", null), this.get("last-job-error", null)]);
+    const locked = channels.filter((c) => c.locked).length;
+    return `📊 <b>وضعیت</b>\n\n` +
+      `مانیتورینگ: ${settings.monitoring ? "🟢 روشن" : "🔴 خاموش"}` +
+      `${settings.monitoringResync ? " (در حال همگام‌سازی شروع؛ پست‌های مدت خاموشی رد می‌شوند)" : ""}\n` +
+      `کانال قفل‌شده: ${locked} از ${channels.length}\n` +
+      `فاصله بررسی: ${settings.monitoring && locked ? "هر ۱۰ ثانیه" : "هر ۵۵ ثانیه"}\n` +
+      `آخرین بررسی: ${s.lastCheck ? new Date(s.lastCheck).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) : "—"}\n` +
+      `آخرین بررسی موفق: ${s.lastOkAt ? new Date(s.lastOkAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) : "—"}\n` +
+      `صف ارسال: ${jobs.length} پست\n` +
+      `رله گروه‌ها: ${(await this.groupRoutes()).filter((r) => r.enabled).length} مسیر روشن` +
+      `${this.tgBotConfigured() ? "" : " (ربات تلگرام ست نشده)"}\n` +
+      ((await this.get("bale-outage", null))
+        ? `⚠️ بله در دسترس نیست؛ پست‌ها در صف می‌مانند و بعد از رفع مشکل ارسال می‌شوند.\n` : "") +
+      (lastDelivery
+        ? `آخرین تحویل تأییدشده بله: ${esc(lastDelivery.method)} (پیام ${lastDelivery.messageIds.join(",")})\n`
+        : "هنوز تحویل تأییدشده‌ای ثبت نشده است.\n") +
+      (lastJobError
+        ? `آخرین خطای ارسال: ${esc(lastJobError.error)} (تلاش ${lastJobError.attempts})\n` : "") +
+      (s.error ? `آخرین خطای مانیتورینگ: ${esc(s.error)}\n` : "خطای مانیتورینگ ثبت نشده است.\n");
+  }
+
+  async handleBaleUpdate(update) {
+    // Claim BEFORE any reply/side effect: webhook + polling copies of
+    // the same update race here and exactly one may proceed.
+    if (!(await this.claimUpdate("bale", update.update_id))) {
+      console.log("bale update duplicate ignored", update.update_id);
+      return { ok: true, ignored: "duplicate" };
+    }
+    const msg = update.message;
+    const cb = update.callback_query;
+    const fromId = String((cb && cb.from && cb.from.id) || (msg && msg.from && msg.from.id) || "");
+    const record = {
+      at: Date.now(), kind: cb ? "callback" : msg ? "message" : "other",
+      fromAdmin: await this.isBaleAdmin(fromId),
+      command: msg && typeof msg.text === "string"
+        ? msg.text.trim().split(/\s+/)[0].slice(0, 32) : null,
+      msgDate: (msg && msg.date) || null, outcome: "received",
+    };
+    const finish = async (outcome, error) => {
+      record.outcome = outcome;
+      if (error) record.error = String(error).slice(0, 160);
+      await this.ctx.storage.put("last-bale-update", record).catch(() => {});
+      console.log("bale update", record.kind, record.command || "",
+        "admin", record.fromAdmin, outcome, record.error || "");
+    };
+    // Non-admins are silent everywhere except /id (open to everyone)
+    // and a routed Bale group, whose ordinary messages relay to
+    // Telegram. Route commands in a group need owner/group-admin
+    // (checked in the inner handler).
+    const groupCandidate = !!(msg && isGroupChat(msg.chat) && !cb);
+    const idCandidate = !!(msg && !cb && commandOf(msg) === "/id");
+    const recipientStart = !!(msg && !cb && !isGroupChat(msg.chat)
+      && commandOf(msg) === "/start"
+      && await this.isRecipient(fromId));
+    if (!record.fromAdmin && !groupCandidate && !idCandidate
+        && !recipientStart) {
+      await finish("ignored-non-admin"); return;
+    }
+    // Drop stale queued message updates (e.g. pending from the previous
+    // webhook). Callbacks are exempt: cb.message.date is the date of the
+    // menu message the button sits on, which is legitimately old.
+    const updateDate = (msg && msg.date) || 0;
+    if (updateDate && updateDate < Date.now() / 1000 - 900) {
+      await finish("ignored-stale"); return;
+    }
+    try {
+      await this.handleBaleUpdateInner(update, msg, cb);
+      await finish("handled");
+    } catch (err) {
+      await finish("error", (err && err.message) || err);
+      throw err;
+    }
+  }
+
+  // One step of a Bale admin flow. Returns true when finished,
+  // false when the flow continues (next step already saved), or
+  // null when the input does not belong to the flow.
+  async handleAdminFlow(flow, trimmed, { routes, isOwner, send, flowKey }) {
+    const isId = /^-?\d+$/.test(trimmed);
+    if (flow.step === "await-tg-id" && isId) {
+      await this.ctx.storage.put(flowKey,
+        { step: "await-bale-id", tgId: trimmed });
+      await send(
+        "حالا شناسه‌ی گروه بله را بفرست.\n(داخل گروه بله دستور /id را بفرست تا شناسه‌اش را بگیری؛ لغو: /cancel)");
+      return false;
+    }
+    if (flow.step === "await-bale-id" && isId) {
+      const { routes: next, route } = pairRoute(routes, flow.tgId, trimmed);
+      await this.saveGroupRoutes(next);
+      const view = this.routesView(next);
+      await send(
+        `✅ مسیر ساخته شد و روشن است.\n${esc(routeLabel(route))}\n\n${view.text}`,
+        view.markup);
+      return true;
+    }
+    if (flow.step === "await-recipient-id" && isId) {
+      if (trimmed === this.adminId()) {
+        await send("خودت گیرنده اصلی هستی و همیشه روشن است؛ شناسه دیگری بفرست یا /cancel.");
+        return false;
+      }
+      const recipients = await this.recipients();
+      if (recipients.some((r) => String(r.id) === trimmed)) {
+        const view = this.recipientsView(recipients);
+        await send(`این گیرنده از قبل هست.\n\n${view.text}`, view.markup);
+        return true;
+      }
+      let title = null;
+      try {
+        const chat = await this.bale("getChat", { chat_id: trimmed });
+        title = (chat && (chat.title
+          || [chat.first_name, chat.last_name].filter(Boolean).join(" ")
+          || chat.username)) || null;
+      } catch { /* title is display-only; delivery will surface errors */ }
+      recipients.push({ id: trimmed, enabled: true, title });
+      await this.saveRecipients(recipients);
+      const view = this.recipientsView(recipients);
+      await send(`✅ گیرنده اضافه شد: ${esc(title || trimmed)} (${esc(trimmed)})\n\n${view.text}`,
+        view.markup);
+      return true;
+    }
+    if (flow.step === "await-admin-id" && isId) {
+      // Legacy flow from before limited admins were merged into
+      // recipients: treat the id as a new recipient.
+      if (!isOwner) return true;
+      const recipients = await this.recipients();
+      if (trimmed !== this.adminId()
+          && !recipients.some((r) => String(r.id) === trimmed)) {
+        recipients.push({ id: trimmed, enabled: true, title: null });
+        await this.saveRecipients(recipients);
+      }
+      const view = this.recipientsView(recipients);
+      await send(`✅ گیرنده اضافه شد: ${esc(trimmed)}\n\n${view.text}`, view.markup);
+      return true;
+    }
+    if (flow.step === "await-add-channel") {
+      await send("⏳ در حال افزودن کانال/گروه…");
+      const r = await this.addChannelByInput(trimmed);
+      await send(r.ok
+        ? `✅ «${esc(r.title)}» اضافه و قفل شد.`
+        : `⚠️ ${esc(r.error)}`);
+      return true;
+    }
+    if (flow.step === "await-template") {
+      const tpl = await this.templateSettings();
+      const value = trimmed === "-" ? "" : trimmed.slice(0, 300);
+      if (flow.field === "header") tpl.header = value || DEFAULT_HEADER_TEMPLATE;
+      else if (flow.field === "forward") tpl.forward = value || DEFAULT_FORWARD_TEMPLATE;
+      else if (flow.field === "captionPrefix") tpl.captionPrefix = value;
+      await this.saveTemplateSettings(tpl);
+      const view = this.templateView(tpl);
+      await send(`✅ قالب ذخیره شد.\n\n${view.text}`, view.markup);
+      return true;
+    }
+    return null;
+  }
+
+  async handleBaleUpdateInner(update, msg, cb) {
+    const [settings, channels, routes] = await Promise.all([
+      this.settings(), this.channels(), this.groupRoutes()]);
+    const fromId = String((cb && cb.from && cb.from.id)
+      || (msg && msg.from && msg.from.id) || "");
+    const fromAdmin = await this.isBaleAdmin(fromId);
+    const isOwner = fromId === this.adminId();
+    const replyChat = (cb && cb.message && cb.message.chat.id)
+      || (msg && msg.chat && msg.chat.id) || this.adminId();
+    const send = (text, markup) => this.baleSend(text, markup, replyChat);
+
+    // Bale group: /id for everyone, route commands for owner/group
+    // admins, otherwise relay to Telegram.
+    if (msg && isGroupChat(msg.chat)) {
+      const command = commandOf(msg);
+      if (command === "/id") {
+        if (!this.idRateLimited("bale", msg.chat.id, fromId || "anon")) {
+          await this.handleBaleGroupCommand(command, msg);
+        }
+        return;
+      }
+      if (ROUTE_COMMANDS.includes(command)) {
+        // Recipients: only /id and /start work, nothing else.
+        if (!isOwner && await this.isRecipient(fromId)) return;
+        if (await this.isBaleGroupAdmin(msg.chat.id, fromId)) {
+          await this.handleBaleGroupCommand(command, msg);
+        }
+        return;
+      }
+      if (command || isBotAuthored(msg)) return;
+      const route = findRouteByBale(routes, msg.chat.id);
+      if (!route || !route.enabled) return;
+      if (!route.baleTitle && msg.chat.title) {
+        route.baleTitle = msg.chat.title;
+        await this.saveGroupRoutes(routes);
+      }
+      if (msg.media_group_id) await this.bufferRelayAlbum("bale2tg", route, msg);
+      else await this.enqueueRelay("bale2tg", route, [msg]);
+      return;
+    }
+    // Private /id is open to everyone (own ids only).
+    if (msg && !cb && commandOf(msg) === "/id") {
+      if (!this.idRateLimited("bale", msg.chat.id, fromId || "anon")) {
+        await this.bale("sendMessage", {
+          chat_id: msg.chat.id,
+          text: idReplyText("بله", msg.chat, msg.from),
+        }).catch(() => {});
+      }
+      return;
+    }
+    // Recipient private /start: one simple message, no menu.
+    if (!isOwner && msg && !cb && commandOf(msg) === "/start"
+        && await this.isRecipient(fromId)) {
+      await this.bale("sendMessage", {
+        chat_id: msg.chat.id,
+        text: "سلام 👋 پست کانال‌های تلگرام اینجا برات ارسال می‌شود.",
+      }).catch(() => {});
+      return;
+    }
+    if (!fromAdmin) return; // owner only beyond this point
+
+    if (msg && typeof msg.text === "string") {
+      // Multi-step flows (route/recipient/admin/template), keyed per
+      // admin so added admins do not collide with the owner.
+      const flowKey = `admin-flow:${fromId}`;
+      const flow = await this.get(flowKey, null)
+        || (isOwner ? await this.get("admin-flow", null) : null);
+      const trimmed = msg.text.trim();
+      const clearFlow = async () => {
+        await this.ctx.storage.delete(flowKey);
+        if (isOwner) await this.ctx.storage.delete("admin-flow");
+      };
+      if (flow && trimmed === "/cancel") {
+        await clearFlow();
+        const menu = this.mainMenu(settings, channels, routes);
+        await send(`لغو شد.\n\n${menu.text}`, menu.markup);
+        return;
+      }
+      // Navigation commands always win over a half-finished flow, so
+      // /help (categorized sections) can never be swallowed as flow input.
+      const navCommand = trimmed.split(/\s+/)[0].split("@")[0];
+      if (flow && ["/help", "/start", "/menu"].includes(navCommand)) {
+        await clearFlow();
+      } else if (flow) {
+        const done = await this.handleAdminFlow(flow, trimmed, {
+          routes, isOwner, send, flowKey,
+        });
+        if (done) { await clearFlow(); return; }
+        if (done === false) return; // flow continues (next step saved)
+      }
+      // Accept "/start", "/start@your_bot" and "/start <args>".
+      // Commands are case-insensitive ("/Help", "/Start" work too).
+      const text = msg.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase();
+      const link = parseTelegramPostLink(msg.text);
+      if (link && !text.startsWith("/")) {
+        // One manual-link job per source message, claimed before the
+        // ⏳ reply so a duplicate delivery cannot even echo replies.
+        if (msg.message_id !== undefined && !this.claimOnce(
+          `linkmsg:bale:${msg.chat.id}:${msg.message_id}`)) return;
+        await send("⏳ در حال انتقال پست تلگرام به بله…");
+        const result = await this.fetchPostByLink(link);
+        await send(result.ok
+          ? `✅ پست «${esc(result.title || "")}» در صف انتقال قرار گرفت${result.count > 1 ? ` (${result.count} پیام آلبوم)` : ""}؛ به‌زودی همین‌جا می‌آید.`
+          : `⚠️ ${esc(result.error)}`);
+      } else if (text === "/start" || text === "/menu") {
+        const menu = this.mainMenu(settings, channels, routes);
+        await send(menu.text, menu.markup);
+      } else if (text === "/routes") {
+        const view = this.routesView(routes);
+        await send(view.text, view.markup);
+      } else if (text === "/recipients") {
+        const view = this.recipientsView(await this.recipients());
+        await send(view.text, view.markup);
+      } else if (text === "/admins") {
+        const view = this.recipientsView(await this.recipients());
+        await send(view.text, view.markup);
+      } else if (text === "/template") {
+        const view = this.templateView(await this.templateSettings());
+        await send(view.text, view.markup);
+      } else if (text === "/channels") {
+        const view = this.channelList(channels, 0, false);
+        await send(view.text, view.markup);
+      } else if (text === "/status") {
+        await send(await this.statusText(),
+          { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] });
+      } else if (text === "/recoverparked") {
+        const r = await this.recoverParked();
+        await send(`🔁 ${r.enqueued} پست متوقف‌شده برای ارسال مجدد در صف قرار گرفت.`);
+      } else if (text === "/redeliver") {
+        const r = await this.redeliverLatest();
+        await send(
+          `🔁 آخرین پست کانال‌های قفل‌شده بررسی شد؛ ${r.enqueued} پست برای ارسال مجدد در صف قرار گرفت.`);
+      } else if (text === "/help") {
+        const view = this.helpView();
+        const result = await send(view.text, view.markup);
+        await this.recordHelpDelivery(result, view, "/help");
+      } else if (text === "/refresh") {
+        await this.startChannelRefresh(true);
+        await send("🔄 در حال به‌روزرسانی لیست کانال‌ها از تلگرام…");
+      } else if (text === "/send") {
+        const arg = msg.text.trim().replace(/^\/send(@\S+)?\s*/, "");
+        await send("⏳ در حال ارسال به Saved Messages…");
+        try {
+          const r = await this.sendToSaved(arg, msg.reply_to_message);
+          await send(r.ok
+            ? "✅ به Saved Messages تلگرام ارسال شد."
+            : `⚠️ ${esc(r.error)}`);
+        } catch (err) {
+          await send(`⚠️ ارسال به Saved Messages ناموفق بود: ${esc(String((err && err.message) || err).slice(0, 140))}`);
+        }
+      } else if (text === "/addchannel" || text === "/add_channel") {
+        const arg = msg.text.trim().replace(/^\/\S+\s*/, "");
+        if (!arg) {
+          await this.ctx.storage.put(flowKey, { step: "await-add-channel" });
+          await send("یوزرنیم، لینک t.me یا شناسه کانال/گروه را بفرست (لغو: /cancel)");
+        } else {
+          await send("⏳ در حال افزودن کانال/گروه…");
+          const r = await this.addChannelByInput(arg);
+          await send(r.ok
+            ? `✅ «${esc(r.title)}» اضافه و قفل شد.`
+            : `⚠️ ${esc(r.error)}`);
+        }
+      } else if (!text.startsWith("/")
+          && /^(?:-100\d{6,}|@\w{3,}|(?:https?:\/\/)?(?:t\.me|telegram\.me)\/(?:\+|joinchat\/|c\/|s\/)?[\w+\/-]+)(?:\s+\+(?:zip|nozip|\d{1,4}))*$/i
+            .test(msg.text.trim())
+          && parseAddChannelInput(msg.text.trim())) {
+        // Plain channel reference (@name, -100… id, t.me link, with
+        // optional +zip/+cap) means add + auto-join, not search.
+        await send("⏳ در حال افزودن کانال/گروه و عضویت…");
+        const r = await this.addChannelByInput(msg.text.trim());
+        await send(r.ok
+          ? `✅ «${esc(r.title)}» اضافه و قفل شد.`
+          : `⚠️ ${esc(r.error)}`);
+      } else if (!text.startsWith("/")
+          && /https?:\/\/[^\s]+/i.test(msg.text)
+          && !/(^|\.)t\.me\//i.test(msg.text)
+          && !/telegram\.me\//i.test(msg.text)) {
+        const url = /https?:\/\/[^\s]+/i.exec(msg.text)[0]
+          .replace(/[)\]}>.,;]+$/, "");
+        if (msg.message_id !== undefined && !this.claimOnce(
+          `linkmsg:bale:${msg.chat.id}:${msg.message_id}`)) return;
+        await send("⏳ در حال بررسی لینک مستقیم…");
+        const r = await this.handleDirectLink(url);
+        if (!r.ok) await send(`⚠️ ${esc(r.error)}`);
+      } else if (!text.startsWith("/")) {
+        const view = this.channelSearch(channels, msg.text);
+        await send(view.text, view.markup);
+      } else {
+        const menu = this.mainMenu(settings, channels, routes);
+        await send(menu.text, menu.markup);
+      }
+      return;
+    }
+    if (!cb) return;
+    const data = String(cb.data || "");
+    const parts = data.split(":");
+    let view = null;
+    let toast = null;
+    const findChannel = (id) => channels.find((c) => String(c.id) === String(id));
+    if (parts[0] === "del" && parts[1] && parts[2]) {
+      // Admin-only (gated above): delete post from chat + database.
+      const r = await this.deleteDeliveredPost(parts[1], parts[2]);
+      toast = r.total ? "🗑 پست حذف شد" : "🗑 حذف شد (پیامی در چت پیدا نشد)";
+    }
+    else if (parts[0] === "dl" && parts[1]) {
+      const job = await this.get(`job:${parts[1]}`, null);
+      if (!job || job.stage !== "pending") {
+        toast = "این پست دیگر در انتظار دانلود نیست (شاید منقضی شده).";
+      } else if ((job.pendingExpiresAt || 0) <= Date.now()) {
+        await this.deleteJob(job);
+        toast = "مهلت ۴۸ ساعته این پست تمام شده است.";
+      } else if (!this.claimOnce(
+          `dlclick:${job.id}:${Math.floor(Date.now() / 10_000)}`)) {
+        toast = "در حال دانلود است…";
+      } else {
+        job.pendingClicked = true;
+        job.stage = (job.files && job.files.length) ? "download" : "upload";
+        job.readyAt = Date.now();
+        await this.saveJob(job);
+        await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+        toast = "⏳ دانلود شروع شد";
+        view = {
+          text: `${esc(job.summaryText || "پست")}\n\n⏳ در حال دانلود و ارسال…`,
+          markup: { inline_keyboard: [] },
+        };
+      }
+    }
+    else if (data === "defer") {
+      const st = await this.settings();
+      st.deferMedia = !st.deferMedia;
+      await this.ctx.storage.put("settings", st);
+      settings.deferMedia = st.deferMedia;
+      toast = st.deferMedia
+        ? "ارسال با دکمه روشن شد" : "ارسال با دکمه خاموش شد؛ رسانه فوری می‌آید";
+      view = this.mainMenu(settings, channels, routes);
+    }
+    else if (data === "savedmon") {
+      const st = await this.settings();
+      st.savedMonitoring = !st.savedMonitoring;
+      if (st.savedMonitoring) {
+        st.savedBaselineAt = Date.now();
+        st.savedCheckAt = 0; // baseline check right away, no backlog
+      }
+      await this.ctx.storage.put("settings", st);
+      settings.savedMonitoring = st.savedMonitoring;
+      toast = st.savedMonitoring
+        ? "پیام‌های ذخیره‌شده روشن شد" : "پیام‌های ذخیره‌شده خاموش شد";
+      view = this.mainMenu(settings, channels, routes);
+      await this.ctx.storage.setAlarm(Date.now() + 100).catch(() => {});
+    }
+    else if (data === "addch") {
+      await this.ctx.storage.put(`admin-flow:${fromId}`,
+        { step: "await-add-channel" });
+      view = {
+        text: "➕ <b>افزودن کانال/گروه</b>\n\n" +
+          "یوزرنیم، لینک t.me یا شناسه عددی را بفرست؛ حساب خودکار عضو می‌شود و قفل‌شده به لیست اضافه می‌شود.\n" +
+          "نمونه: <code>@channel</code> یا <code>https://t.me/channel +zip +100</code>\n" +
+          "(+zip یعنی زیپ روشن، +100 یعنی سقف 100MB؛ لغو: /cancel)",
+        markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] },
+      };
+    }
+    else if (data === "gr") view = this.routesView(routes);
+    else if (data === "gr:add") {
+      await this.ctx.storage.put(`admin-flow:${fromId}`, { step: "await-tg-id" });
+      view = {
+        text: "➕ <b>افزودن مسیر رله</b>\n\nشناسه‌ی گروه تلگرام را بفرست.\n" +
+          "(ربات تلگرام را به گروه اضافه کن و داخل گروه /id بفرست تا شناسه‌اش را بگیری؛ لغو: /cancel)",
+        markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] },
+      };
+    } else if (parts[0] === "gr" && parts[1] === "t") {
+      const route = routes[Number(parts[2])];
+      if (route) {
+        route.enabled = !route.enabled;
+        await this.saveGroupRoutes(routes);
+        toast = route.enabled ? "رله روشن شد" : "رله خاموش شد";
+      }
+      view = this.routesView(routes);
+    } else if (parts[0] === "gr" && parts[1] === "d") {
+      const route = routes[Number(parts[2])];
+      view = route ? {
+        text: `🗑 مسیر حذف شود؟\n\n${esc(routeLabel(route))}`,
+        markup: { inline_keyboard: [
+          [{ text: "✅ بله، حذف کن", callback_data: `gr:dd:${parts[2]}` }],
+          [{ text: "⬅️ برگشت", callback_data: "gr" }],
+        ]},
+      } : this.routesView(routes);
+    } else if (parts[0] === "gr" && parts[1] === "dd") {
+      const route = routes[Number(parts[2])];
+      const next = route ? routes.filter((r) => r.id !== route.id) : routes;
+      await this.saveGroupRoutes(next);
+      toast = "مسیر حذف شد";
+      view = this.routesView(next);
+    }
+    else if (data === "rc") view = this.recipientsView(await this.recipients());
+    else if (parts[0] === "rcch") {
+      view = this.recipientsChannelsView(channels, Number(parts[1]) || 0);
+    }
+    else if (data === "rc:add") {
+      await this.ctx.storage.put(`admin-flow:${fromId}`,
+        { step: "await-recipient-id" });
+      view = {
+        text: "➕ <b>افزودن گیرنده</b>\n\nشناسه‌ی چت بله را بفرست (کاربر، گروه یا کانال).\n" +
+          "(شناسه هر چت با دستور /id داخل همان چت معلوم می‌شود؛ ربات باید به آن چت دسترسی داشته باشد؛ لغو: /cancel)",
+        markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] },
+      };
+    } else if (parts[0] === "rc" && parts[1] === "t") {
+      const recipients = await this.recipients();
+      const r = recipients[Number(parts[2])];
+      if (r) {
+        r.enabled = r.enabled === false;
+        await this.saveRecipients(recipients);
+        toast = r.enabled ? "گیرنده روشن شد" : "گیرنده خاموش شد";
+      }
+      view = this.recipientsView(recipients);
+    } else if (parts[0] === "rc" && parts[1] === "d") {
+      const recipients = await this.recipients();
+      const r = recipients[Number(parts[2])];
+      view = r ? {
+        text: `🗑 گیرنده حذف شود؟\n\n${esc(r.title || "")} (${esc(r.id)})`,
+        markup: { inline_keyboard: [
+          [{ text: "✅ بله، حذف کن", callback_data: `rc:dd:${parts[2]}` }],
+          [{ text: "⬅️ برگشت", callback_data: "rc" }],
+        ]},
+      } : this.recipientsView(recipients);
+    } else if (parts[0] === "rc" && parts[1] === "dd") {
+      const recipients = await this.recipients();
+      const r = recipients[Number(parts[2])];
+      const next = r ? recipients.filter((x) => String(x.id) !== String(r.id))
+        : recipients;
+      await this.saveRecipients(next);
+      toast = "گیرنده حذف شد";
+      view = this.recipientsView(next);
+    }
+    else if (parts[0] === "adm") {
+      // Legacy limited-admin buttons now open the recipients section.
+      view = this.recipientsView(await this.recipients());
+    }
+    else if (data === "tpl") {
+      view = this.templateView(await this.templateSettings());
+    } else if (parts[0] === "tpl"
+        && ["header", "forward", "prefix"].includes(parts[1])) {
+      const field = parts[1] === "prefix" ? "captionPrefix" : parts[1];
+      await this.ctx.storage.put(`admin-flow:${fromId}`,
+        { step: "await-template", field });
+      const label = field === "header" ? "سربرگ پست کانال"
+        : field === "forward" ? "سربرگ فوروارد رله" : "پیشوند کپشن";
+      view = {
+        text: `✏️ <b>${label}</b>\n\nمتن قالب را بفرست.` +
+          (field === "captionPrefix"
+            ? "\nبرای خالی‌کردن پیشوند، فقط - بفرست."
+            : "\nجای‌نگهدارها: {title} {username} {link} {id}\nبرای برگشت به پیش‌فرض، فقط - بفرست.") +
+          "\n(لغو: /cancel)",
+        markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] },
+      };
+    } else if (data === "tpl:sender") {
+      const tpl = await this.templateSettings();
+      tpl.showSender = !tpl.showSender;
+      await this.saveTemplateSettings(tpl);
+      toast = tpl.showSender ? "نام فرستنده نمایش داده می‌شود"
+        : "نام فرستنده پنهان شد";
+      view = this.templateView(tpl);
+    } else if (data === "tpl:reset") {
+      await this.saveTemplateSettings({
+        header: DEFAULT_HEADER_TEMPLATE,
+        forward: DEFAULT_FORWARD_TEMPLATE,
+        captionPrefix: "", showSender: true,
+      });
+      toast = "قالب به پیش‌فرض برگشت";
+      view = this.templateView(await this.templateSettings());
+    }
+    else if (data === "refresh") {
+      await this.startChannelRefresh(true);
+      toast = "🔄 در حال به‌روزرسانی لیست کانال‌ها…";
+      view = this.mainMenu(settings, channels, routes);
+    }
+    else if (data === "m") view = this.mainMenu(settings, channels, routes);
+    else if (parts[0] === "ch") view = this.channelList(channels, Number(parts[1]) || 0, false);
+    else if (parts[0] === "lk") view = this.channelList(channels, Number(parts[1]) || 0, true);
+    else if (parts[0] === "mon") {
+      const next = await this.setMonitoring(!settings.monitoring);
+      settings.monitoring = next.monitoring;
+      settings.monitoringBaselineAt = next.monitoringBaselineAt;
+      settings.monitoringResync = next.monitoringResync;
+      toast = settings.monitoring
+        ? "مانیتورینگ شروع شد؛ پست‌های مدت خاموشی منتقل نمی‌شوند."
+        : "مانیتورینگ خاموش شد";
+      view = this.mainMenu(settings, channels, routes);
+      if (settings.monitoring) await this.ctx.storage.setAlarm(Date.now() + 100);
+    } else if (parts[0] === "st") {
+      view = { text: await this.statusText(),
+        markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] } };
+    } else if (parts[0] === "help") {
+      view = this.helpView(parts[1]);
+    } else if (parts[0] === "t") {
+      const c = findChannel(parts[1]);
+      if (c) {
+        c.locked = !c.locked;
+        // A never-configured channel locks with zip OFF (the default);
+        // an explicit zip choice survives unlock/relock.
+        if (c.locked && !c.zipConfigured) c.zip = false;
+        await this.ctx.storage.put("channels", channels);
+        toast = c.locked ? `🔒 «${trunc(c.title, 30)}» قفل شد` : `🔓 «${trunc(c.title, 30)}» باز شد`;
+        view = parts[4] === "s"
+          ? this.channelSettings(c, Number(parts[2]) || 0, parts[3] === "1")
+          : this.channelList(channels, Number(parts[2]) || 0, parts[3] === "1");
+        if (c.locked) await this.ctx.storage.setAlarm(Date.now() + 1000);
+      }
+    } else if (parts[0] === "s") {
+      const c = findChannel(parts[1]);
+      if (c) view = this.channelSettings(c, Number(parts[2]) || 0, parts[3] === "1");
+    } else if (parts[0] === "z") {
+      const c = findChannel(parts[1]);
+      if (c) {
+        c.zip = !this.zipEnabled(c);
+        c.zipConfigured = true;
+        await this.ctx.storage.put("channels", channels);
+        toast = c.zip ? "زیپ روشن شد" : "زیپ خاموش شد";
+        view = this.channelSettings(c, Number(parts[2]) || 0, parts[3] === "1");
+      }
+    } else if (parts[0] === "sh") {
+      const c = findChannel(parts[1]);
+      if (c) {
+        c.shareToOthers = c.shareToOthers === false;
+        await this.ctx.storage.put("channels", channels);
+        toast = c.shareToOthers
+          ? "ارسال به گیرنده‌ها روشن شد" : "ارسال به گیرنده‌ها خاموش شد؛ فقط خودت می‌گیری";
+        view = this.recipientsChannelsView(channels, Number(parts[2]) || 0);
+      }
+    } else if (parts[0] === "c") {
+      const c = findChannel(parts[1]);
+      if (c) {
+        c.capMB = Number(parts[2]) || DEFAULT_CAP_MB;
+        await this.ctx.storage.put("channels", channels);
+        toast = `سقف حجم ${c.capMB}MB شد`;
+        view = this.channelSettings(c, Number(parts[3]) || 0, parts[4] === "1");
+      }
+    }
+    await this.bale("answerCallbackQuery", {
+      callback_query_id: cb.id, ...(toast ? { text: toast } : {}),
+    }).catch(() => {});
+    await this.ctx.storage.setAlarm(Date.now() + 1000).catch(() => {});
+    if (view && cb.message) {
+      let result = null;
+      try {
+        result = await this.bale("editMessageText", {
+          chat_id: cb.message.chat.id, message_id: cb.message.message_id,
+          text: view.text, parse_mode: "HTML", reply_markup: view.markup,
+        });
+      } catch {
+        result = await send(view.text, view.markup);
+      }
+      if (parts[0] === "help") {
+        await this.recordHelpDelivery(
+          result && result.message_id !== undefined
+            ? result : { message_id: cb.message.message_id },
+          view, `callback:${data}`);
+      }
+    }
+  }
+  // Proof-of-delivery for the categorized help: Bale-confirmed
+  // message_id + the exact button labels that were sent.
+  async recordHelpDelivery(result, view, via) {
+    const buttons = ((view.markup && view.markup.inline_keyboard) || [])
+      .flat().map((b) => b.text);
+    const record = {
+      at: new Date().toISOString(), via,
+      messageId: (result && result.message_id) ?? null, buttons,
+    };
+    await this.ctx.storage.put("last-help-delivery", record).catch(() => {});
+    console.log("help delivered", via, "message", record.messageId,
+      "buttons", buttons.join(" | "));
+    return record;
+  }
+  helpView(section) {
+    const sections = {
+      start: {
+        title: "🚀 <b>شروع سریع</b>",
+        body:
+          "۱. از «📺 لیست کانال‌ها» کانال‌های موردنظرت را قفل کن.\n" +
+          "۲. مانیتورینگ را روشن کن.\n" +
+          "۳. پست جدید حدود ۱۰ ثانیه بعد از انتشار دیده می‌شود و پس از دانلود و آپلود همین‌جا می‌آید.\n\n" +
+          "⏸ اگر مانیتورینگ را خاموش و بعد روشن کنی، پست‌های مدت خاموشی منتقل نمی‌شوند؛ از همان لحظه شروع می‌کند.",
+      },
+      channels: {
+        title: "📺 <b>کانال‌ها</b>",
+        body:
+          "🔒 <b>قفل‌کردن:</b> از لیست کانال‌ها؛ برای پیداکردن کانال، اسمش را همین‌جا بفرست.\n" +
+          "🔄 کانال تازه در لیست نیست؟ «به‌روزرسانی لیست کانال‌ها» را بزن.\n" +
+          "➕ <b>افزودن با نام:</b> دکمه «افزودن کانال/گروه» یا دستور:\n" +
+          "<code>/addchannel @name +zip +100</code>\n" +
+          "حساب خودکار عضو می‌شود و کانال قفل‌شده اضافه می‌شود.\n\n" +
+          "⚙️ کنار هر کانال:\n" +
+          `• زیپ روشن/خاموش (پیش‌فرض: خاموش)\n` +
+          `• سقف حجم هر پست (پیش‌فرض: ${DEFAULT_CAP_MB}MB)\n` +
+          "• فایل APK همیشه زیپ می‌شود.\n" +
+          "• فایل بزرگ‌تر از ۱۵MB در چند بخش می‌آید.\n\n" +
+          "🗑 زیر هر پست دکمه «حذف» هست؛ پست از چت و دیتابیس حذف می‌شود و دوباره ارسال نمی‌شود.\n" +
+          "↩️ پستی که روی پست دیگری ریپلای شده باشد، لینک پست پاسخ‌داده‌شده همراهش می‌آید.",
+      },
+      links: {
+        title: "🔘 <b>ارسال با دکمه و لینک‌ها</b>",
+        body:
+          "🔘 <b>ارسال با دکمه:</b> اول خلاصه پست رسانه‌ای می‌آید؛ فایل فقط با دکمه «⬇️ دانلود پست» دانلود می‌شود.\n" +
+          "پست معلق تا ۴۸ ساعت نگه داشته می‌شود.\n\n" +
+          "🔗 <b>لینک پست تلگرام:</b> لینک t.me را همین‌جا بفرست تا همان پست با آلبوم کامل به بله بیاید.\n\n" +
+          "⬇️ <b>لینک مستقیم فایل:</b> لینک http/https فایل را بفرست؛ خلاصه و دکمه دانلود می‌آید.\n" +
+          "سقف دانلود مستقیم: 500MB.\n\n" +
+          "🔒 محتوای لینک دستی و مستقیم فقط برای خودت می‌آید، نه گیرنده‌ها.",
+      },
+      recipients: {
+        title: "👥 <b>گیرنده‌های پست کانال‌ها</b>",
+        body:
+          "پست کانال‌ها برای گیرنده‌های اضافه هم کپی می‌شود:\n" +
+          "کاربر، گروه یا کانال بله.\n\n" +
+          "📺 در بخش گیرنده‌ها، «کانال‌های ارسالی به گیرنده‌ها» مشخص می‌کند:\n" +
+          "• پست کدام کانال برای گیرنده‌ها برود.\n" +
+          "• کدام کانال فقط برای خودت بیاید.\n\n" +
+          "🔒 گیرنده به تنظیمات دسترسی ندارد؛ فقط /id و /start ساده برایش کار می‌کند.",
+      },
+      relay: {
+        title: "🔗 <b>رله گروه‌ها</b>",
+        body:
+          "پیام گروه تلگرام و گروه بله دوطرفه و ریل‌تایم منتقل می‌شود.\n\n" +
+          "✅ متن، عکس، ویدیو، فایل، صدا و ویس\n" +
+          "✅ ویدیومسیج و استیکر\n" +
+          "✅ نظرسنجی، لوکیشن، مخاطب و تاس\n" +
+          "✅ آلبوم و ریپلای\n\n" +
+          "🆔 شناسه هر گروه با /id داخل همان گروه گرفته می‌شود.\n" +
+          "👑 دستورهای مسیر را ادمین‌های همان گروه هم می‌توانند بدهند.",
+      },
+      saved: {
+        title: "💾 <b>پیام‌های ذخیره‌شده</b>",
+        body:
+          "پیام‌های Saved Messages تلگرام به بله می‌آیند؛\n" +
+          "حتی اگر مانیتورینگ کانال‌ها خاموش باشد.\n\n" +
+          "داخل Saved Messages:\n" +
+          "• <code>/stop</code> ← خاموش‌کردن مانیتورینگ کانال‌ها\n" +
+          "• <code>/start</code> ← روشن‌کردن مانیتورینگ کانال‌ها\n\n" +
+          "📤 ارسال از بله به Saved Messages:\n" +
+          "• <code>/send متن</code>\n" +
+          "• یا روی فایل بله ریپلای کن و بنویس <code>/send</code>",
+      },
+      settings: {
+        title: "⚙️ <b>تنظیمات</b>",
+        body:
+          "✏️ <b>قالب پیام:</b> سربرگ پست و فوروارد و پیشوند کپشن.\n" +
+          "جای‌نگهدارها: <code>{title}</code> <code>{username}</code> <code>{link}</code> <code>{id}</code>\n\n" +
+          "🔘 <b>ارسال با دکمه:</b> خلاصه اول، دانلود با کلیک.\n" +
+          "💾 <b>پیام‌های ذخیره‌شده:</b> روشن/خاموش از منوی اصلی.\n" +
+          "👥 <b>گیرنده‌ها:</b> مدیریت گیرنده‌ها و کانال‌های ارسالی به آن‌ها.\n" +
+          "🔗 <b>رله گروه‌ها:</b> ساخت، روشن/خاموش و حذف مسیرها.",
+      },
+      commands: {
+        title: "⌨️ <b>دستورها</b>",
+        body:
+          "<code>/start</code> — منوی اصلی\n" +
+          "<code>/channels</code> — لیست کانال‌ها\n" +
+          "<code>/addchannel</code> — افزودن کانال/گروه\n" +
+          "<code>/routes</code> — رله گروه‌ها\n" +
+          "<code>/recipients</code> — گیرنده‌های پست کانال‌ها\n" +
+          "<code>/template</code> — قالب پیام\n" +
+          "<code>/send</code> — ارسال به Saved Messages\n" +
+          "<code>/refresh</code> — به‌روزرسانی لیست کانال‌ها\n" +
+          "<code>/status</code> — وضعیت ربات\n" +
+          "<code>/redeliver</code> — بررسی ارسال مجدد آخرین پست\n" +
+          "<code>/help</code> — همین راهنما\n" +
+          "<code>/id</code> — شناسه چت و کاربر (برای همه)\n\n" +
+          "🔒 به‌جز /id، این ربات فقط به مالک جواب می‌دهد؛ گیرنده فقط /start و /id دارد.",
+      },
+    };
+    const back = { inline_keyboard: [
+      [{ text: "❓ بخش‌های راهنما", callback_data: "help" },
+       { text: "🏠 منوی اصلی", callback_data: "m" }],
+    ] };
+    const sec = sections[section];
+    if (sec) return { text: `${sec.title}\n\n${sec.body}`, markup: back };
+    return {
+      text:
+        "❓ <b>راهنما</b>\n\n" +
+        "پست کانال‌های تلگرام را به بله می‌آورم و گروه تلگرام و بله را دوطرفه وصل می‌کنم.\n\n" +
+        "یک بخش را انتخاب کن 👇",
+      // One full-width button per section, as requested.
+      markup: { inline_keyboard: [
+        [{ text: "🚀 شروع سریع", callback_data: "help:start" }],
+        [{ text: "📺 کانال‌ها", callback_data: "help:channels" }],
+        [{ text: "🔘 ارسال با دکمه و لینک‌ها", callback_data: "help:links" }],
+        [{ text: "👥 گیرنده‌ها", callback_data: "help:recipients" }],
+        [{ text: "🔗 رله گروه‌ها", callback_data: "help:relay" }],
+        [{ text: "💾 پیام‌های ذخیره‌شده", callback_data: "help:saved" }],
+        [{ text: "⚙️ تنظیمات", callback_data: "help:settings" }],
+        [{ text: "⌨️ دستورها", callback_data: "help:commands" }],
+        [{ text: "🏠 منوی اصلی", callback_data: "m" }],
+      ] },
+    };
+  }
+
+  // Sanitized Bale webhook diagnostics (never token/hash values).
+  async baleInfo() {
+    const info = await this.bale("getWebhookInfo", {});
+    let url = null;
+    try {
+      const u = new URL(info && info.url);
+      url = `${u.protocol}//${u.host}${u.pathname.replace(/\/[0-9a-f]{16,}$/i, "/<hash>")}`;
+    } catch { url = info && info.url ? "<unparsable>" : null; }
+    return {
+      url,
+      pendingUpdateCount: (info && info.pending_update_count) ?? null,
+      lastErrorDate: (info && info.last_error_date)
+        ? new Date(info.last_error_date * 1000).toISOString() : null,
+      lastErrorMessage: (info && info.last_error_message) || null,
+      maxConnections: (info && info.max_connections) ?? null,
+      lastBaleUpdate: await this.get("last-bale-update", null),
+      lastHelpDelivery: await this.get("last-help-delivery", null),
+    };
+  }
+  async resetBaleWebhook() {
+    // Webhook delivery from Bale is being blocked at the Cloudflare edge
+    // (403/1010, updates never reach the Worker; pending count stuck).
+    // Switch to outbound getUpdates polling from the DO tick instead:
+    // delete the webhook so Bale queues updates for polling.
+    await this.bale("deleteWebhook", {});
+    await this.pollBaleUpdates(true);
+    return this.baleInfo();
+  }
+  // Poll Bale updates (admin commands/callbacks). Webhook delivery is
+  // unreliable here, so the DO pulls updates itself every few seconds.
+  async pollBaleUpdates(force = false) {
+    const now = Date.now();
+    if (!force && this.lastBalePoll && now - this.lastBalePoll < 2_000) return;
+    this.lastBalePoll = now;
+    let offset = await this.get("bale-update-offset", 0);
+    const firstDrain = !(await this.get("bale-poll-init", false));
+    for (let batch = 0; batch < 10; batch++) {
+      let updates;
+      try {
+        updates = await this.bale("getUpdates",
+          { offset, limit: 50, timeout: 0 });
+      } catch (err) {
+        console.error("bale getUpdates failed",
+          String((err && err.message) || err).slice(0, 160));
+        return;
+      }
+      if (!Array.isArray(updates) || !updates.length) return;
+      for (const update of updates) {
+        if (typeof update.update_id === "number") {
+          offset = Math.max(offset, update.update_id + 1);
+        }
+        const msg = update.message;
+        const cb = update.callback_query;
+        const fromId = String((cb && cb.from && cb.from.id) ||
+          (msg && msg.from && msg.from.id) || "");
+        const msgAge = msg && msg.date
+          ? Date.now() / 1000 - msg.date : Infinity;
+        // Recover recent admin commands (e.g. a queued /start); never
+        // replay old callbacks/menu taps from the stuck queue.
+        // Admin commands/callbacks plus ordinary messages in a Bale
+        // group (group relay; route/enabled/admin checks happen inside).
+        const actionable = ((await this.isBaleAdmin(fromId))
+          && ((msg && msgAge < 900) || (cb && !firstDrain)))
+          || (msg && msgAge < 900 && !firstDrain
+            && (isGroupChat(msg.chat) || commandOf(msg) === "/id"
+              || (commandOf(msg) === "/start"
+                && await this.isRecipient(fromId))));
+        if (actionable) {
+          await this.handleBaleUpdate(update).catch((err) =>
+            console.error("bale update failed",
+              String((err && err.message) || err)));
+        } else {
+          // Claim skipped updates too, so a webhook copy of an update
+          // polling decided not to replay cannot slip through.
+          await this.claimUpdate("bale", update.update_id).catch(() => {});
+        }
+      }
+      await this.ctx.storage.put("bale-update-offset", offset);
+      await this.ctx.storage.put("bale-poll-init", true);
+      if (updates.length < 50) return;
+    }
+  }
+  async simulateStart() {
+    await this.handleBaleUpdate({
+      message: {
+        message_id: 0,
+        from: { id: Number(this.adminId()) },
+        chat: { id: Number(this.adminId()), type: "private" },
+        date: Math.floor(Date.now() / 1000),
+        text: "/start",
+      },
+    });
+    return { lastBaleUpdate: await this.get("last-bale-update", null) };
+  }
+
+  async status() {
+    const s = await this.mt();
+    const [jobs, lastDelivery, lastJobError, channels, settings,
+      baleOutage, readPending, parked, refresh, refreshResult, routes,
+      lastRelay, lastTgUpdate] = await Promise.all([
+      this.listJobs(), this.get("last-delivery", null),
+      this.get("last-job-error", null), this.channels(), this.settings(),
+      this.get("bale-outage", null), this.get("read-pending", {}),
+      this.ctx.storage.list({ prefix: "parked:" }),
+      this.get("channels-refresh", null),
+      this.get("channels-refresh-result", null), this.groupRoutes(),
+      this.get("last-relay-delivery", null),
+      this.get("last-tg-update", null)]);
+    const intervalMs = this.monitorIntervalMs(settings, channels);
+    if (!s.lastCheck || Date.now() - s.lastCheck > intervalMs + 15_000) {
+      const alarm = await this.ctx.storage.getAlarm();
+      if (alarm === null) await this.ctx.storage.setAlarm(Date.now() + 2000);
+    }
+    return {
+      ok: Boolean(s.lastOk),
+      dc: s.dc || null,
+      lastCheck: s.lastCheck ? new Date(s.lastCheck).toISOString() : null,
+      lastOkAt: s.lastOkAt ? new Date(s.lastOkAt).toISOString() : null,
+      rpcMs: typeof s.rpcMs === "number" ? s.rpcMs : null,
+      error: s.lastOk ? null : (s.error || null),
+      checks: s.checks || 0,
+      monitorIntervalMs: intervalMs,
+      monitoring: !!settings.monitoring,
+      monitoringBaselineAt: settings.monitoringBaselineAt
+        ? new Date(settings.monitoringBaselineAt).toISOString() : null,
+      monitoringResyncPending: !!(settings.monitoring
+        && settings.monitoringResync),
+      monitoringResyncRemaining: settings.monitoringResync
+        ? settings.monitoringResync.remaining.length : 0,
+      monitoringLastResyncMs: settings.monitoringLastResyncMs ?? null,
+      jobs: jobs.length,
+      jobProgress: jobs.map((j) => ({
+        stage: j.stage || null, mode: j.mode || null,
+        downloaded: (j.files || []).reduce((a, f) => a + (f.downloaded || 0), 0),
+        totalSize: j.totalSize || 0, partIdx: j.partIdx || 0,
+        attempts: j.attempts || 0,
+      })),
+      lockedChannels: channels.filter((c) => c.locked).length,
+      totalChannels: channels.length,
+      channelsRefreshPending: !!refresh,
+      channelsRefreshResult: refreshResult,
+      groupRoutes: routes.length,
+      baleRecipients: (await this.recipients())
+        .filter((r) => r.enabled !== false).length,
+      groupRoutesEnabled: routes.filter((r) => r.enabled).length,
+      tgBotConfigured: this.tgBotConfigured(),
+      deferMedia: !!settings.deferMedia,
+      savedMonitoring: !!settings.savedMonitoring,
+      savedIntervalMs: settings.savedMonitoring ? 10_000 : MONITOR_SLOW_MS,
+      savedLastCheckAt: settings.savedCheckAt
+        ? new Date(settings.savedCheckAt).toISOString() : null,
+      pendingPosts: jobs.filter((j) => j.stage === "pending").length,
+      lastTgUpdate,
+      lastRelayDelivery: lastRelay && {
+        at: new Date(lastRelay.at).toISOString(),
+        direction: lastRelay.direction, messageIds: lastRelay.messageIds,
+        receivedAt: lastRelay.receivedAt
+          ? new Date(lastRelay.receivedAt).toISOString() : null,
+        latencyMs: typeof lastRelay.latencyMs === "number"
+          ? lastRelay.latencyMs : null,
+        ageMs: typeof lastRelay.ageMs === "number" ? lastRelay.ageMs : null,
+      },
+      baleOutageSince: baleOutage ? new Date(baleOutage.since).toISOString() : null,
+      readPending: Object.keys(readPending).length,
+      parkedJobs: parked.size,
+      lastDelivery: lastDelivery && {
+        at: new Date(lastDelivery.at).toISOString(),
+        method: lastDelivery.method, ok: lastDelivery.ok,
+        messageIds: lastDelivery.messageIds,
+      },
+      lastJobError: lastJobError && {
+        at: new Date(lastJobError.at).toISOString(),
+        stage: lastJobError.stage, mode: lastJobError.mode,
+        attempts: lastJobError.attempts, error: lastJobError.error,
+      },
+    };
+  }
+
+
+  // Authenticated diagnostics for one channel/message (metadata only,
+  // never access hashes or post text). Outer route is hash-gated.
+  async debugChannel(channelId, msgId) {
+    const channels = await this.channels();
+    const ch = channels.find((c) => String(c.id) === String(channelId));
+    if (!ch) return { found: false };
+    const locked = channels.filter((c) => c.locked);
+    const s = await this.mt();
+    const jobs = await this.listJobs();
+    const out = {
+      found: true,
+      channel: {
+        id: String(ch.id), title: ch.title, username: ch.username,
+        locked: !!ch.locked, pts: ch.pts || 0,
+        capMB: ch.capMB || DEFAULT_CAP_MB,
+        zip: this.zipEnabled(ch), zipConfigured: !!ch.zipConfigured,
+      },
+      lockedIndex: locked.findIndex((c) => String(c.id) === String(channelId)),
+      lockedCount: locked.length,
+      registryTotal: channels.length,
+      registryIndex: channels.findIndex((c) => String(c.id) === String(channelId)),
+      listIndex: [...channels]
+        .sort((a, b) => String(a.title).localeCompare(String(b.title)))
+        .findIndex((c) => String(c.id) === String(channelId)),
+      sweepCursor: s.sweepCursor || 0,
+      checks: s.checks || 0,
+      lastCheck: s.lastCheck ? new Date(s.lastCheck).toISOString() : null,
+      seen: msgId ? this.isSeen(ch.id, msgId) : null,
+      delivered: msgId
+        ? !!(await this.get(`delivered:${ch.id}:${msgId}`, null)) : null,
+      queuedJobs: jobs
+        .filter((j) => String(j.channelId) === String(channelId))
+        .map((j) => ({
+          id: j.id, stage: j.stage, mode: j.mode,
+          msgIds: j.messages.map((m) => m.id),
+          readyAt: j.readyAt ? new Date(j.readyAt).toISOString() : null,
+          attempts: j.attempts || 0, error: j.error || null,
+        })),
+      pendingChannelDiff: await this.get("pending-channel-diff", []),
+    };
+    if (msgId) {
+      try {
+        const messages = await this.rpc(
+          encodeGetChannelMessages(ch.id, ch.accessHash, [msgId]),
+          { decode: parseChannelMessages });
+        const m = messages[0] || null;
+        out.message = m && {
+          id: m.id, date: new Date(m.date * 1000).toISOString(),
+          groupedId: m.groupedId, textLen: (m.text || "").length,
+          media: m.media && {
+            kind: m.media.kind, mime: m.media.mime, size: m.media.size,
+            dcId: m.media.dcId, isVideo: !!m.media.isVideo,
+            sticker: !!m.media.sticker, stickerKind: m.media.stickerKind || null,
+            fileName: m.media.fileName || null,
+          },
+        };
+      } catch (err) {
+        out.messageError = String((err && err.message) || err);
+      }
+    }
+    try {
+      const diff = await this.rpc(
+        encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts || 1, 100),
+        { decode: parseChannelDifference });
+      out.channelDifference = {
+        kind: diff.kind, pts: diff.pts || null,
+        final: diff.final !== false,
+        messageIds: (diff.messages || []).map((m) => m.id),
+      };
+    } catch (err) {
+      out.channelDifferenceError = String((err && err.message) || err);
+    }
+    try {
+      const history = await this.rpc(
+        encodeGetChannelHistory(ch.id, ch.accessHash, 5),
+        { decode: parseChannelHistory });
+      out.latestIds = history.filter((m) => m && m.id).map((m) => m.id);
+    } catch (err) {
+      out.historyError = String((err && err.message) || err);
+    }
+    return out;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/status") return Response.json(await this.status());
+    if (url.pathname === "/debug" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      return Response.json(await this.debugChannel(body.channelId, body.msgId));
+    }
+    if (url.pathname === "/tick") { await this.tick(); return Response.json({ ok: true }); }
+    if (url.pathname === "/bale" && request.method === "POST") {
+      const update = await request.json().catch(() => null);
+      if (update) {
+        try { await this.handleBaleUpdate(update); }
+        catch (err) { console.error("bale update failed", String(err && err.message || err)); }
+      }
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/refreshchannels" && request.method === "POST") {
+      return Response.json({ ok: true, ...(await this.startChannelRefresh(false)) });
+    }
+    if (url.pathname === "/recover" && request.method === "POST") {
+      return Response.json({ ok: true, ...(await this.redeliverLatest()) });
+    }
+    if (url.pathname === "/recovermsg" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      return Response.json(await this.recoverMessages(body.channelId, body.msgIds));
+    }
+    if (url.pathname === "/baleinfo" && request.method === "POST") {
+      return Response.json({ ok: true, ...(await this.baleInfo()) });
+    }
+    if (url.pathname === "/balewebhook" && request.method === "POST") {
+      return Response.json({ ok: true, ...(await this.resetBaleWebhook()) });
+    }
+    if (url.pathname === "/simstart" && request.method === "POST") {
+      return Response.json({ ok: true, ...(await this.simulateStart()) });
+    }
+    if (url.pathname === "/balesim" && request.method === "POST") {
+      const body = await request.json().catch(() => null);
+      if (!body) return Response.json({ ok: false, error: "bad body" });
+      // {sim:"admin-text", text, updateId?, messageId?} builds an
+      // admin private-chat update server-side (admin id never leaves
+      // the Worker); otherwise body is a raw Bale update.
+      const update = body.sim === "admin-text" ? {
+        update_id: body.updateId,
+        message: {
+          message_id: body.messageId,
+          from: { id: Number(this.adminId()) },
+          chat: { id: Number(this.adminId()), type: "private" },
+          date: Math.floor(Date.now() / 1000),
+          text: String(body.text || ""),
+        },
+      } : body;
+      try {
+        const r = await this.handleBaleUpdate(update);
+        return Response.json({ ok: true, result: r || null,
+          lastBaleUpdate: await this.get("last-bale-update", null) });
+      } catch (err) {
+        return Response.json({ ok: false,
+          error: String((err && err.message) || err) });
+      }
+    }
+    if (url.pathname === "/tgbot" && request.method === "POST") {
+      const update = await request.json().catch(() => null);
+      if (!update) return Response.json({ ok: true });
+      try {
+        return Response.json(await this.handleTgBotUpdate(update));
+      } catch (err) {
+        console.error("tg bot update failed", String(err && err.message || err));
+        return Response.json({ ok: true });
+      }
+    }
+    if (url.pathname === "/tgsetup" && request.method === "POST") {
+      return Response.json({ ok: true, ...(await this.tgBotSetup(url.origin)) });
+    }
+    if (url.pathname === "/tginfo" && request.method === "POST") {
+      return Response.json({ ok: true, ...(await this.tgBotInfo()) });
+    }
+    if (url.pathname === "/tgsim" && request.method === "POST") {
+      const update = await request.json().catch(() => null);
+      if (!update) return Response.json({ ok: false, error: "bad update" });
+      try {
+        return Response.json(await this.handleTgBotUpdate(update));
+      } catch (err) {
+        return Response.json({ ok: false,
+          error: String((err && err.message) || err) });
+      }
+    }
+    if (url.pathname === "/dctest" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      const dc = Number(body.dc) || 2;
+      const out = { dc };
+      try {
+        await this.invalidateDcAuth(dc);
+        const r = await this.resolveDcAuth(dc);
+        out.resolved = true; out.authorized = true;
+        const { encodeGetState: egs } = await import("./tl.js").catch(() => ({}));
+        out.note = "resolve ok";
+      } catch (err) {
+        out.error = String((err && err.message) || err).slice(0, 200);
+      }
+      const all = await this.get("dc-auth", {});
+      out.dcAuthKeys = Object.keys(all);
+      out.entryAuthorized = !!(all[dc] && all[dc].authorized);
+      return Response.json(out);
+    }
+    if (url.pathname === "/parked" && request.method === "POST") {
+      const map = await this.ctx.storage.list({ prefix: "parked:" });
+      return Response.json({ ok: true, parked: [...map.values()] });
+    }
+    if (url.pathname === "/routes" && request.method === "POST") {
+      const routes = await this.groupRoutes();
+      return Response.json({ ok: true, routes,
+        tgBotConfigured: this.tgBotConfigured() });
+    }
+    if (url.pathname === "/seed" && request.method === "POST") {
+      if (await this.get("seeded", false)) return new Response("already seeded", { status: 403 });
+      const body = await request.json().catch(() => null);
+      if (!body || !Array.isArray(body.channels)) return new Response("bad seed", { status: 400 });
+      const channels = body.channels.map((c) => ({
+        id: String(c.id), accessHash: String(c.accessHash),
+        title: c.title || String(c.id), username: c.username || null,
+        locked: false, zip: false, zipConfigured: false,
+        capMB: DEFAULT_CAP_MB, pts: 0,
+      }));
+      await this.ctx.storage.put("channels", channels);
+      await this.ctx.storage.put("seeded", true);
+      return Response.json({ ok: true, channels: channels.length });
+    }
+    return new Response("not found", { status: 404 });
+  }
+}
+
+let balePathCache = null;
+let seedPathCache = null;
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const stub = env.MT_STATE.get(env.MT_STATE.idFromName("main"));
+    if (url.pathname === "/" || url.pathname === "/status") {
+      return stub.fetch("https://mtproto-state/status");
+    }
+    if (!balePathCache) balePathCache = `/bale/${(await sha256Hex(env.BALE_BOT_TOKEN || "")).slice(0, 32)}`;
+    if (url.pathname === balePathCache && request.method === "POST") {
+      const body = await request.text();
+      ctx.waitUntil(stub.fetch("https://mtproto-state/bale", {
+        method: "POST", headers: { "content-type": "application/json" }, body,
+      }));
+      return Response.json({ ok: true });
+    }
+    // Telegram relay bot webhook: secret-derived path, inert (404)
+    // until TG_BOT_TOKEN secret exists.
+    if (env.TG_BOT_TOKEN && url.pathname.startsWith("/tg/")
+        && request.method === "POST") {
+      const tgPath = `/tg/${(await sha256Hex(env.TG_BOT_TOKEN)).slice(0, 32)}`;
+      if (url.pathname === tgPath) {
+        const body = await request.text();
+        ctx.waitUntil(stub.fetch("https://mtproto-state/tgbot", {
+          method: "POST", headers: { "content-type": "application/json" }, body,
+        }));
+        return Response.json({ ok: true });
+      }
+    }
+    if (!seedPathCache) seedPathCache = `/seed/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
+    if (url.pathname === seedPathCache && request.method === "POST") {
+      return stub.fetch("https://mtproto-state/seed", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: await request.text(),
+      });
+    }
+    const recoverPath = `/recover/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
+    if (url.pathname === recoverPath && request.method === "POST") {
+      return stub.fetch("https://mtproto-state/recover", { method: "POST" });
+    }
+    const debugPath = `/debug/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
+    if (url.pathname === debugPath && request.method === "POST") {
+      return stub.fetch("https://mtproto-state/debug", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: await request.text(),
+      });
+    }
+    const recoverMsgPath = `/recovermsg/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
+    if (url.pathname === recoverMsgPath && request.method === "POST") {
+      return stub.fetch("https://mtproto-state/recovermsg", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: await request.text(),
+      });
+    }
+    const diagHash = (await sha256Hex(env.MT_SESSION || "")).slice(0, 32);
+    for (const name of ["baleinfo", "balewebhook", "simstart", "refreshchannels",
+      "tgsetup", "tginfo", "routes", "tgsim", "balesim", "parked", "dctest"]) {
+      if (url.pathname === `/${name}/${diagHash}` && request.method === "POST") {
+        return stub.fetch(`https://mtproto-state/${name}`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: await request.text(),
+        });
+      }
+    }
+    return new Response("not found", { status: 404 });
+  },
+  async scheduled(_event, env, ctx) {
+    const stub = env.MT_STATE.get(env.MT_STATE.idFromName("main"));
+    ctx.waitUntil(stub.fetch("https://mtproto-state/tick"));
+  },
+};
