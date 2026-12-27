@@ -504,6 +504,7 @@ export class MtProtoState {
     this.busy = false;
     this.processingJobs = new Set(); // job ids in-flight (tick vs relay lane)
     this.albumLocks = new Map(); // per-album buffer mutex (concurrent updates)
+    this.relayAlbumReady = new Map(); // relay album key -> flush timestamp
     this.baleOutageKnown = undefined; // cached: skip storage reads per send
     this.savedCheckMem = 0; this.lastSeenPrune = 0; this.mtPersistAt = 0;
     // Recipient fan-out is MEMORY-ONLY by owner decision: no DB job,
@@ -2291,31 +2292,37 @@ export class MtProtoState {
     const key = `relay-album:${direction}:${srcChat}:${message.media_group_id}`;
     // Album items arrive as concurrent webhook invocations; the
     // get-push-put must be serialized or items overwrite each other.
+    let readyAt = 0;
     await this.withAlbumLock(key, async () => {
       const stored = await this.get(key, null);
       const items = stored && Array.isArray(stored.items) ? stored.items : [];
       if (!items.some((m) => m.message_id === message.message_id)) items.push(message);
+      readyAt = Date.now() + RELAY_ALBUM_DELAY_MS;
       await this.put(key, {
-        direction, routeId: route.id, items,
-        readyAt: Date.now() + RELAY_ALBUM_DELAY_MS,
+        direction, routeId: route.id, items, readyAt,
       });
+      this.relayAlbumReady.set(key, readyAt);
     });
-    await this.alarmAt(Date.now() + RELAY_ALBUM_DELAY_MS + 100)
-      .catch(() => {});
-    // Flush inline after the grouping window instead of waiting for a
-    // tick that may be busy with monitor/download work. Concurrent
-    // album-item invocations race here; flushRelayAlbums deletes the
-    // buffer key before enqueueing, so exactly one of them wins.
-    await new Promise((r) => setTimeout(r, RELAY_ALBUM_DELAY_MS + 50));
-    await this.flushRelayAlbums().catch((err) =>
-      console.error("relay album flush failed", String((err && err.message) || err)));
+    // Do not sleep inside this invocation: DO duration counts the
+    // whole grouping window for every album item. The persisted
+    // readyAt + alarm wakes a tick ~1.2s after the last item, and
+    // tick flushes due albums before the other lanes. A busy tick
+    // may delay the flush by seconds; completeness is preserved
+    // because flushRelayAlbums re-checks readyAt under the lock.
+    await this.alarmAt(readyAt + 50).catch(() => {});
   }
   async flushRelayAlbums() {
     const map = await this.listKv({ prefix: "relay-album:" });
     const now = Date.now();
     let flushed = false;
+    let nextReadyAt = Infinity;
     for (const [key, initial] of map.entries()) {
-      if (!initial || (initial.readyAt || 0) > now) continue;
+      if (!initial) { this.relayAlbumReady.delete(key); continue; }
+      this.relayAlbumReady.set(key, initial.readyAt || 0);
+      if ((initial.readyAt || 0) > now) {
+        nextReadyAt = Math.min(nextReadyAt, initial.readyAt);
+        continue;
+      }
       // Claim under the album lock and re-check readiness: a late item
       // may have extended readyAt after the list snapshot.
       const stored = await this.withAlbumLock(key, async () => {
@@ -2324,13 +2331,26 @@ export class MtProtoState {
         await this.del(key);
         return cur;
       });
-      if (!stored) continue;
+      if (!stored) {
+        // Late item extended the window (or another flush claimed
+        // it): refresh the in-memory schedule from storage.
+        const cur = await this.get(key, null);
+        if (cur && (cur.readyAt || 0) > Date.now()) {
+          this.relayAlbumReady.set(key, cur.readyAt);
+          nextReadyAt = Math.min(nextReadyAt, cur.readyAt);
+        } else this.relayAlbumReady.delete(key);
+        continue;
+      }
+      this.relayAlbumReady.delete(key);
       const routes = await this.groupRoutes();
       const route = routes.find((r) => r.id === stored.routeId);
       if (!route || !route.enabled) continue;
       const items = [...stored.items].sort((a, b) => a.message_id - b.message_id);
       await this.enqueueRelay(stored.direction, route, items);
       flushed = true;
+    }
+    if (nextReadyAt !== Infinity) {
+      await this.alarmAt(nextReadyAt + 50).catch(() => {});
     }
     return flushed;
   }
@@ -6376,8 +6396,15 @@ export class MtProtoState {
             ? Math.max(JOB_ALARM_MS,
               Math.min(...this.fanoutQueue.map((j) => j.readyAt || 0)) - now)
             : Infinity;
+          // Relay album grouping window: wake at readyAt to flush
+          // instead of sleeping inside the webhook invocation.
+          const albumTimes = [...this.relayAlbumReady.values()];
+          const albumDelay = albumTimes.length
+            ? Math.max(50, Math.min(...albumTimes) + 50 - now)
+            : Infinity;
           delay = Math.min(monitorDelay, resyncDelay, jobDelay, readDelay,
-            savedDelay, fanoutDelay, active ? 10_000 : MONITOR_SLOW_MS);
+            savedDelay, fanoutDelay, albumDelay,
+            active ? 10_000 : MONITOR_SLOW_MS);
         }
         await this.alarmAt(now + delay);
       } catch (err) {
