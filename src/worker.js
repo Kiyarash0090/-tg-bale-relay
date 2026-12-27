@@ -379,11 +379,21 @@ export function quotaAllowsJob(job, level) {
 // Fan-out is the lowest queue priority: owner posts, relay and
 // monitoring always run before recipient copies.
 export function jobRank(job) {
-  if (job.kind === "fanout") return 3;
+  if (job.kind === "fanout") return 4;
   if (job.stage === "prepare") return 0;
   if (job.mode === "text"
       || (job.kind === "group-relay" && !(job.files || []).length)) return 1;
-  return 2;
+  // Small posts (incl. a small document-album zip) jump ahead of a
+  // large file transfer instead of waiting behind it.
+  return jobEstimatedBytes(job) > PART ? 3 : 2;
+}
+// Grouped document album: try Bale sendMediaGroup with document
+// items; if Bale does not support that, files go individually and
+// consecutively (never zipped just for being an album).
+export function isDocumentAlbumFiles(files) {
+  return Array.isArray(files) && files.length > 1
+    && !isAlbumFiles(files)
+    && !files.some((f) => f.sticker);
 }
 // Per-recipient fan-out state lives inside the ONE aggregate job.
 // Legacy jobs (recipientIdx/copyIdx) migrate in place: recipients
@@ -3432,7 +3442,12 @@ export class MtProtoState {
             const have = new Set(job.messages.map((m) => m.id));
             for (const m of group.messages) if (!have.has(m.id)) job.messages.push(m);
             job.messages.sort((a, b) => a.id - b.id);
-            job.readyAt = Date.now() + 45_000; // wait for remaining album parts
+            // Wait briefly for remaining album parts, but never
+            // reset the full window on each merge (a 9-doc album
+            // arrived very late): cap total wait at ~20s.
+            job.albumFirstAt = job.albumFirstAt || Date.now();
+            job.readyAt = Math.min(Date.now() + 15_000,
+              job.albumFirstAt + 20_000);
             await this.saveJob(job);
             await this.noteAccepted(group.ch.id, group.messages);
             for (const m of group.messages) this.markSeen(group.ch.id, m.id);
@@ -3442,7 +3457,8 @@ export class MtProtoState {
         const job = await this.enqueue({
           channelId: group.ch.id, title: group.ch.title, username: group.ch.username || null,
           messages: group.messages, albumKey: key,
-          readyAt: Date.now() + 45_000,
+          albumFirstAt: Date.now(),
+          readyAt: Date.now() + 15_000,
         });
         await this.put(key, job.id);
         await this.noteAccepted(group.ch.id, group.messages);
@@ -4166,7 +4182,8 @@ export class MtProtoState {
     for (const msg of job.messages) {
       const text = expandedText(msg);
       if (text && !caption) caption = text;
-      else if (text && text !== caption) caption += `\n${text}`;
+      else if (text && text !== caption
+          && !caption.split("\n").includes(text)) caption += `\n${text}`;
       if (msg.media && msg.media.special) {
         // Poll/location/venue/contact/dice: re-sent natively, no file.
         specials.push(msg.media.special);
@@ -4234,12 +4251,19 @@ export class MtProtoState {
     job.isAlbum = isAlbumFiles(files) && !specials.length && !isApk
       && !job.forceEncrypted;
     if (job.isAlbum) job.mode = "direct";
+    // Document/mixed grouped album stays individual files (media
+    // group if Bale accepts document items, else consecutive
+    // singles), even if the channel zip toggle is on.
+    const groupedAlbum = (job.messages || []).some((m) => m.groupedId);
+    job.isDocAlbum = groupedAlbum && !specials.length && !isApk
+      && isDocumentAlbumFiles(files);
+    if (job.isDocAlbum) job.mode = "direct";
     // Multipart files go as spanned ZIP (.z01.. data disks +
     // one small final .zip disk), whatever the channel zip toggle
     // says; single-part files keep their current format.
     const estParts = multipartPartCount(job,
       job.mode === "zip" ? this.zipSegments(job).total : null);
-    if (!job.isAlbum && estParts > 1
+    if (!job.isAlbum && !job.isDocAlbum && estParts > 1
         && (job.mode === "zip" || job.mode === "direct")
         && !job.hasSticker) {
       job.spannedZip = true;
@@ -5877,6 +5901,64 @@ export class MtProtoState {
     }
     // direct / sticker mode
     const files = job.files;
+    // Document album: try one Bale media group of document items
+    // (caption once, on the first item). If Bale does not support
+    // document media groups, remember that and fall through to
+    // individual consecutive sends in the same burst — never zip.
+    if (job.isDocAlbum && !job.docAlbumFallback
+        && !this.docMediaGroupUnsupported
+        && !(job.fileIdx || 0) && !(job.partIdx || 0)
+        && files.every((f) => (f.size || 0) <= BALE_UPLOAD_SAFE_BYTES)) {
+      const groups = fanoutAlbumGroups(files);
+      if (groups) {
+        try {
+          for (let g = job.docAlbumGroupIdx || 0; g < groups.length; g++) {
+            const group = groups[g];
+            if (group.length === 1) throw new Error("single-item group");
+            const form = new FormData();
+            form.append("chat_id", this.adminId());
+            const media = [];
+            for (let j = 0; j < group.length; j++) {
+              const i = group[j]; const f = files[i];
+              const data = job.stage === "stream"
+                ? await this.downloadRange(job, i, 0, f.size)
+                : this.readRange(job, i, 0, f.size);
+              form.append(`file${j}`, new Blob([data],
+                { type: f.mime || "application/octet-stream" }), f.fileName);
+              media.push({ type: "document", media: `attach://file${j}`,
+                ...(g === 0 && j === 0
+                  ? { caption: this.captionFor(job) } : {}) });
+            }
+            form.append("media", JSON.stringify(media));
+            const result = await this.bale("sendMediaGroup", null, form);
+            await this.recordDelivery(job, "sendMediaGroup(document)", result);
+            job.docAlbumGroupIdx = g + 1;
+            job.attempts = 0;
+            await this.saveJob(job, true);
+          }
+          job.needsDeleteFollowup = true;
+          return this.finishUpload(job);
+        } catch (err) {
+          if (classifyBaleError(err) === "transient") throw err;
+          console.error("bale document media group rejected, individual",
+            String((err && err.message) || err).slice(0, 140));
+          this.docMediaGroupUnsupported = true;
+          job.docAlbumFallback = true;
+          // Groups already delivered stay delivered; individual
+          // sends resume after them, caption only on the very
+          // first file of the album.
+          const doneGroups = groups.slice(0, job.docAlbumGroupIdx || 0);
+          job.fileIdx = doneGroups.reduce((a, g) => a + g.length, 0);
+          job.partIdx = 0;
+          await this.saveJob(job, true);
+          if ((job.fileIdx || 0) >= files.length) {
+            job.needsDeleteFollowup = true;
+            return this.finishUpload(job);
+          }
+          return false;
+        }
+      }
+    }
     // Album: slice into sendMediaGroup groups (<=10 items,
     // <=19MB total each) so a large album never degrades to
     // singles. Progress per group persists; caption on first
@@ -7070,7 +7152,11 @@ export class MtProtoState {
       }
       const blockedByEarlier = (j) => ((j.stage === "upload" || j.stage === "stream" || j.stage === "relay-upload")
         && jobs.some((o) => o.id < j.id && o.stage !== "pending"
-          && String(o.channelId) === String(j.channelId)))
+          && String(o.channelId) === String(j.channelId)
+          // A small post may overtake an earlier LARGE transfer
+          // from the same channel; order among similar sizes holds.
+          && !(jobEstimatedBytes(j) <= PART
+            && jobEstimatedBytes(o) > PART)))
         // Recipient copies keep post order: a fan-out job never
         // overtakes an earlier unfinished fan-out job.
         || (j.kind === "fanout"
