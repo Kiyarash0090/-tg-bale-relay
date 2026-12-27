@@ -143,9 +143,15 @@ export function buildLimits({ writes = 0, metrics = {}, storedBytes = null,
 // Count console lines for the observability estimate. Wrapping once
 // at module load; the DO drains the delta into its metrics on flush.
 let pendingLogEvents = 0;
+let appLogsEnabled = true; // Bale panel toggle; default on
+export function setAppLogsEnabled(on) { appLogsEnabled = on !== false; }
+export function appLogsOn() { return appLogsEnabled; }
 for (const level of ["log", "error", "warn"]) {
   const orig = console[level].bind(console);
-  console[level] = (...args) => { pendingLogEvents++; orig(...args); };
+  console[level] = (...args) => {
+    if (!appLogsEnabled) return; // toggle off: zero app console logs
+    pendingLogEvents++; orig(...args);
+  };
 }
 const PART = 15 * 1024 * 1024; // Bale upload part size
 const PAGE = 8;
@@ -160,6 +166,24 @@ const QUOTA_RESCUE_LARGE_BYTES = 19_000_000; // >70%: defer above Bale cap size
 const QUOTA_RESCUE_SMALL_BYTES = 5 * 1024 * 1024; // >90%: only <=5MB media now
 const FANOUT_BATCH = 10; // copyMessages ids per request (parts/album)
 const FANOUT_PARALLEL = 3; // recipients copied concurrently
+const SWEEP_PARALLEL = 4; // getChannelDifference RPCs in flight (one conn)
+const MONITOR_CONN_MAX_AGE_MS = 90_000; // reopen before idle transport dies
+const BALE_POLL_SLOW_MS = 300_000; // webhook healthy: poll every 5 min
+const BALE_POLL_FAST_WINDOW_MS = 600_000; // poll found updates: stay fast 10m
+const SETTINGS_FLUSH_MS = 90_000;
+const MT_STATE_FLUSH_MS = 300_000;
+const READ_PENDING_FLUSH_MS = 120_000;
+const READ_MARK_COALESCE_MS = 120_000;
+const CACHE_FLUSH_MS = 120_000;
+const CACHED_KV_KEYS = new Set(["pending-channel-diff",
+  "pending-history-recovery", "bale-down-until"]);
+// Conditional Bale polling: normally one getUpdates per 5 min (webhook
+// is primary). If a poll actually finds updates the webhook missed,
+// fast polling resumes for a window; a fresh webhook delivery proves
+// the webhook healthy again and returns polling to slow.
+export function balePollIntervalMs(now, fastUntil, gapMs) {
+  return now < (fastUntil || 0) ? (gapMs || 2_000) : BALE_POLL_SLOW_MS;
+}
 const STREAM_PART = PART; // 15MiB download->upload streaming part
 const ALBUM_MEMORY_CAP = BALE_UPLOAD_SAFE_BYTES; // never hold >19MB album in RAM
 // upload.getFile requires offset and limit divisible by 1024 (and in
@@ -487,6 +511,10 @@ export class MtProtoState {
     this.fanoutQueue = []; this.fanoutSeq = 0;
     this.fanoutSeenMem = new Map(); this.fanoutAdopted = false;
     this.copyMessagesUnsupportedMem = false;
+    this.jobsMem = null; this.jobsLoadPromise = null;
+    this.kvMem = new Map(); // pending-diff/history + bale-down-until
+    this.monitorConn = null; this.monitorConnAt = 0;
+    this.lastBaleWebhookAt = 0; this.balePollFastUntil = 0;
     this.quotaBaselinePending = true; this.channelsPersistAt = 0;
     this.sql = ctx.storage.sql;
     this.sqlExec(`CREATE TABLE IF NOT EXISTS chunks (
@@ -825,17 +853,34 @@ export class MtProtoState {
   }
   async put(key, value) {
     this.bumpWrites(1);
+    if (CACHED_KV_KEYS.has(key)) this.kvMem.set(key, structuredClone(value));
     return this.ctx.storage.put(key, value);
   }
   async del(key) {
     this.bumpWrites(1);
+    this.kvMem.delete(key);
     return this.ctx.storage.delete(key);
+  }
+  // Hot-path KV reads served from memory after first load; put/del
+  // keep the cache coherent, restart reloads from storage.
+  async cachedKv(key, fallback) {
+    if (this.kvMem.has(key)) return structuredClone(this.kvMem.get(key));
+    const v = await this.get(key, fallback);
+    this.kvMem.set(key, structuredClone(v));
+    return structuredClone(v);
+  }
+  async readPending() {
+    if (!this.readPendingMem) {
+      this.readPendingMem = await this.get("read-pending", {});
+    }
+    return this.readPendingMem;
   }
   async alarmAt(when) {
     // Dedupe: an already-scheduled sooner alarm makes a later one
     // pointless; each setAlarm is a row written.
-    if (this.nextAlarmAt && this.nextAlarmAt <= when + 500
-        && this.nextAlarmAt > Date.now() - 1000) return;
+    if (this.nextAlarmAt && this.nextAlarmAt > Date.now() - 1000
+        && (this.nextAlarmAt <= when + 500
+          || Math.abs(this.nextAlarmAt - when) < 500)) return;
     this.nextAlarmAt = when;
     this.bumpWrites(1);
     return this.ctx.storage.setAlarm(when);
@@ -863,15 +908,16 @@ export class MtProtoState {
   async settings() {
     if (!this.settingsMem) {
       this.settingsMem = await this.get("settings", { monitoring: true });
+      setAppLogsEnabled(this.settingsMem.logsEnabled !== false);
     }
     return this.settingsMem;
   }
   // Batched state persistence: pts/settings/delivery bookkeeping used
   // to write a row per tiny change. Cache in memory, flush at most
-  // every 10s (structural changes pass force=true).
+  // every 90s (structural/user changes pass force=true).
   async saveSettings(settings, force = false) {
     this.settingsMem = settings;
-    if (force || Date.now() - (this.settingsPersistAt || 0) > 10_000) {
+    if (force || Date.now() - (this.settingsPersistAt || 0) > SETTINGS_FLUSH_MS) {
       this.settingsPersistAt = Date.now();
       this.settingsDirty = false;
       await this.put("settings", settings);
@@ -879,7 +925,7 @@ export class MtProtoState {
   }
   async saveChannels(channels, force = false) {
     this.channelsMem = channels;
-    if (force || Date.now() - (this.channelsPersistAt || 0) > 10_000) {
+    if (force || Date.now() - (this.channelsPersistAt || 0) > SETTINGS_FLUSH_MS) {
       this.channelsPersistAt = Date.now();
       this.channelsDirty = false;
       await this.put("channels", channels);
@@ -888,33 +934,33 @@ export class MtProtoState {
   async flushBatchedState(force = false) {
     const now = Date.now();
     if (this.settingsDirty && this.settingsMem
-        && (force || now - (this.settingsPersistAt || 0) > 10_000)) {
+        && (force || now - (this.settingsPersistAt || 0) > SETTINGS_FLUSH_MS)) {
       await this.saveSettings(this.settingsMem, true);
     }
     if (this.channelsDirty && this.channelsMem
-        && (force || now - (this.channelsPersistAt || 0) > 10_000)) {
+        && (force || now - (this.channelsPersistAt || 0) > SETTINGS_FLUSH_MS)) {
       await this.saveChannels(this.channelsMem, true);
     }
     if (this.lastDeliveryDirty && this.lastDeliveryMem
-        && (force || now - (this.lastDeliveryPersistAt || 0) > 60_000)) {
+        && (force || now - (this.lastDeliveryPersistAt || 0) > CACHE_FLUSH_MS)) {
       this.lastDeliveryPersistAt = now;
       this.lastDeliveryDirty = false;
       await this.put("last-delivery", this.lastDeliveryMem);
     }
     if (this.readPendingDirty && this.readPendingMem
-        && (force || now - (this.readPendingPersistAt || 0) > 10_000)) {
+        && (force || now - (this.readPendingPersistAt || 0) > READ_PENDING_FLUSH_MS)) {
       this.readPendingPersistAt = now;
       this.readPendingDirty = false;
       await this.put("read-pending", this.readPendingMem);
     }
     if (this.relayLinksDirty && this.relayLinksMem
-        && (force || now - (this.relayLinksPersistAt || 0) > 30_000)) {
+        && (force || now - (this.relayLinksPersistAt || 0) > CACHE_FLUSH_MS)) {
       this.relayLinksPersistAt = now;
       this.relayLinksDirty = false;
       await this.put("relay-links", this.relayLinksMem);
     }
     if (this.fileCacheDirty && this.fileCacheMem
-        && (force || now - (this.fileCachePersistAt || 0) > 30_000)) {
+        && (force || now - (this.fileCachePersistAt || 0) > CACHE_FLUSH_MS)) {
       this.fileCachePersistAt = now;
       this.fileCacheDirty = false;
       await this.put("bale-file-cache", this.fileCacheMem);
@@ -1005,12 +1051,28 @@ export class MtProtoState {
     }
     return settings;
   }
+  // Persistent monitor connection reused across 10s checks: opening
+  // a fresh WebSocket+init per check was pure duration. Reopen when
+  // closed/failed or older than the idle-transport safety age.
   async openMonitorConnection() {
+    const cur = this.monitorConn;
+    if (cur && !cur.closed
+        && Date.now() - this.monitorConnAt < MONITOR_CONN_MAX_AGE_MS) {
+      return cur;
+    }
+    if (cur) { try { cur.close(); } catch {} this.monitorConn = null; }
     const r = await this.resolveDcAuth(null);
-    return MtConnection.open(null, {
+    const conn = await MtConnection.open(null, {
       auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId,
       timeoutMs: 25_000,
     });
+    this.monitorConn = conn;
+    this.monitorConnAt = Date.now();
+    return conn;
+  }
+  dropMonitorConnection(conn) {
+    if (conn && this.monitorConn === conn) this.monitorConn = null;
+    if (conn) { try { conn.close(); } catch {} }
   }
   // Zip default: OFF for a channel that was never explicitly configured.
   // Channels already locked when this default changed (or with zip
@@ -1445,24 +1507,46 @@ export class MtProtoState {
     this.lastDeliveryDirty = true;
     console.log("bale delivered", method, "message_ids", ids.join(","));
   }
+  async deliveredMap(channelId) {
+    if (!this.deliveredMapMem) this.deliveredMapMem = new Map();
+    const key = String(channelId);
+    if (!this.deliveredMapMem.has(key)) {
+      this.deliveredMapMem.set(key,
+        await this.get(`delivered-map:${key}`, { ids: [], maxId: 0, posts: {} }));
+    }
+    return this.deliveredMapMem.get(key);
+  }
   async markJobDelivered(job) {
     const maxId = Math.max(0, ...job.messages.map((m) => m.id));
     if (/^\d+$/.test(String(job.channelId)) && maxId) {
       const key = `delivered-map:${job.channelId}`;
-      const cur = await this.get(key, { ids: [], maxId: 0 });
+      const cur = await this.deliveredMap(job.channelId);
       cur.ids = [...new Set([...(cur.ids || []),
         ...job.messages.map((m) => m.id)])].slice(-200);
       cur.maxId = Math.max(cur.maxId || 0, maxId);
       cur.at = Date.now();
-      await this.put(key, cur);
-      if (!this.readPendingMem) {
-        this.readPendingMem = await this.get("read-pending", {});
+      // postmsgs merged into delivered-map: one record per channel
+      // carries delete-button message ids (last 50 posts).
+      if (job.kind !== "group-relay" && job.sentIds?.length) {
+        cur.posts = cur.posts || {};
+        cur.posts[String((job.messages[0] && job.messages[0].id) || job.id)] = {
+          chatId: this.adminId(), ids: [...new Set(job.sentIds)],
+          msgIds: job.messages.map((m) => m.id),
+          title: job.title || null, at: Date.now(),
+        };
+        const keys = Object.keys(cur.posts);
+        for (const k of keys.slice(0, Math.max(0, keys.length - 50))) {
+          delete cur.posts[k];
+        }
       }
-      const pending = this.readPendingMem;
+      await this.put(key, cur);
+      const pending = await this.readPending();
       const curP = pending[String(job.channelId)];
       pending[String(job.channelId)] = {
         maxId: Math.max(maxId, (curP && curP.maxId) || 0),
-        readyAt: Date.now() + 2_000,
+        // Coalesce read marks: first delivery opens a ~2min window,
+        // later deliveries in it just raise maxId (one readHistory).
+        readyAt: (curP && curP.readyAt) || Date.now() + READ_MARK_COALESCE_MS,
         attempts: (curP && curP.attempts) || 0,
       };
       this.readPendingDirty = true;
@@ -1475,8 +1559,9 @@ export class MtProtoState {
     }
   }
   async isDelivered(channelId, msgId) {
-    const map = await this.get(`delivered-map:${channelId}`, null);
-    if (map && (map.ids || []).includes(Number(msgId))) return true;
+    const map = await this.deliveredMap(channelId);
+    if (map && ((map.ids || []).includes(Number(msgId))
+        || Number(msgId) <= (map.maxId || 0))) return true;
     return !!(await this.get(`delivered:${channelId}:${msgId}`, null));
   }
   // Send any caption overflow text, then finish. Returns true when the
@@ -1511,15 +1596,7 @@ export class MtProtoState {
       if (job.captionTextIdx < chunks.length) { await this.saveJob(job); return false; }
       job.captionFollowUpSent = true;
     }
-    await this.markJobDelivered(job);
-    if (job.kind !== "group-relay" && job.messages && job.messages.length
-        && /^\d+$/.test(String(job.channelId)) && job.sentIds?.length) {
-      await this.put(
-        `postmsgs:${job.channelId}:${(job.messages[0] && job.messages[0].id) || job.id}`,
-        { chatId: this.adminId(), ids: [...new Set(job.sentIds)],
-          msgIds: job.messages.map((m) => m.id),
-          title: job.title || null, at: Date.now() });
-    }
+    await this.markJobDelivered(job); // incl. delete-button mapping
     // Recipient fan-out: copy the owner's delivered messages to every
     // enabled extra recipient as its own queued job, so one blocked
     // recipient never blocks the owner delivery or the other copies.
@@ -1890,10 +1967,7 @@ export class MtProtoState {
   // channels.readHistory for delivered posts, batched over one
   // connection. Failures retry with backoff and never affect delivery.
   async processReadMarks() {
-    if (!this.readPendingMem) {
-      this.readPendingMem = await this.get("read-pending", {});
-    }
-    const pending = this.readPendingMem;
+    const pending = await this.readPending();
     const now = Date.now();
     const due = Object.entries(pending).filter(([, v]) => (v.readyAt || 0) <= now);
     if (!due.length) return false;
@@ -1945,7 +2019,9 @@ export class MtProtoState {
   // so monitoring/sweep never re-forwards the deleted post.
   async deleteDeliveredPost(channelId, msgId) {
     const key = `postmsgs:${channelId}:${msgId}`;
-    const rec = await this.get(key, null);
+    const dmap = await this.deliveredMap(channelId);
+    const rec = (dmap.posts && dmap.posts[String(msgId)])
+      || await this.get(key, null);
     const ids = (rec && rec.ids) || [];
     const chatId = (rec && rec.chatId) || this.adminId();
     let deleted = 0;
@@ -1964,6 +2040,10 @@ export class MtProtoState {
       this.markSeen(channelId, m); // tombstone: never re-forward
     }
     await this.del(key);
+    if (dmap.posts && dmap.posts[String(msgId)]) {
+      delete dmap.posts[String(msgId)];
+      await this.put(`delivered-map:${channelId}`, dmap);
+    }
     for (const j of await this.listJobs()) {
       if (String(j.channelId) === String(channelId)
           && j.messages.some((m) => msgIds.includes(m.id))) {
@@ -2965,13 +3045,46 @@ export class MtProtoState {
     job.stage = job.stage || "prepare";
     job.readyAt = job.readyAt || Date.now();
     await this.put(`job:${job.id}`, job);
+    if (this.jobsMem) this.jobsMem.set(job.id, job);
     return job;
   }
+  // In-memory queue cache: loaded once from storage, then enqueue/
+  // save/delete keep it coherent. Tick hot paths no longer list the
+  // whole job prefix from DB several times per invocation. Returned
+  // job objects are the cached references (mutations are visible);
+  // durability still comes from put() in enqueue/saveJob.
   async listJobs() {
-    const map = await this.listKv({ prefix: "job:" });
-    return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
+    if (!this.jobsMem) {
+      if (!this.jobsLoadPromise) {
+        this.jobsLoadPromise = this.listKv({ prefix: "job:" })
+          .then((map) => {
+            this.jobsMem = new Map(
+              [...map.values()].map((j) => [j.id, j]));
+            return this.jobsMem;
+          })
+          .finally(() => { this.jobsLoadPromise = null; });
+      }
+      await this.jobsLoadPromise;
+    }
+    return [...this.jobsMem.values()]
+      .sort((a, b) => a.id.localeCompare(b.id));
   }
   async saveJob(job, force = false) {
+    // Part progress: persist every 4 parts or 60s, not every 15MiB
+    // part. Restart may resend at most 3 parts (accepted tradeoff).
+    if (!force && this.jobSaveMem) {
+      const prev0 = this.jobSaveMem.get(job.id);
+      if (prev0 && prev0.stage === job.stage
+          && prev0.fileIdx === (job.fileIdx || 0)
+          && (job.partIdx || 0) > (prev0.partIdx || 0)
+          && (job.partIdx || 0) - (prev0.partIdx || 0) < 4
+          && Date.now() - prev0.at < 60_000
+          && prev0.attempts === job.attempts
+          && prev0.docFallback === job.docFallback) {
+        if (this.jobsMem) this.jobsMem.set(job.id, job);
+        return;
+      }
+    }
     const sig = [job.stage, job.fileIdx, job.partIdx, job.attempts,
       job.baleAttempts, job.tgAttempts, job.readyAt, job.docFallback,
       job.textIdx, job.specialIdx, job.captionTextIdx].join("|");
@@ -2980,12 +3093,20 @@ export class MtProtoState {
     const prev = this.jobSaveMem && this.jobSaveMem.get(job.id);
     if (!force && prev && prev.sig === sig
         && downloaded - prev.downloaded < DOWNLOAD_FLUSH_BYTES
-        && Date.now() - prev.at < 60_000) return;
+        && Date.now() - prev.at < 60_000) {
+      if (this.jobsMem) this.jobsMem.set(job.id, job);
+      return;
+    }
     if (!this.jobSaveMem) this.jobSaveMem = new Map();
-    this.jobSaveMem.set(job.id, { sig, downloaded, at: Date.now() });
+    this.jobSaveMem.set(job.id, { sig, downloaded, at: Date.now(),
+      stage: job.stage, fileIdx: job.fileIdx || 0,
+      partIdx: job.partIdx || 0, attempts: job.attempts,
+      docFallback: job.docFallback });
+    if (this.jobsMem) this.jobsMem.set(job.id, job);
     await this.put(`job:${job.id}`, job);
   }
   async deleteJob(job) {
+    if (this.jobsMem) this.jobsMem.delete(job.id);
     this.sqlExec("DELETE FROM chunks WHERE job = ?", job.id);
     await this.del(`job:${job.id}`);
     if (job.albumKey) await this.del(job.albumKey);
@@ -3056,7 +3177,7 @@ export class MtProtoState {
       if (msg.pts) {
         if (ch.pts && msg.pts - ch.pts > (msg.ptsCount || 1)
             && !(baselineSec && msg.date && msg.date < baselineSec)) {
-          const pending = await this.get("pending-channel-diff", []);
+          const pending = await this.cachedKv("pending-channel-diff", []);
           if (!pending.some((p) => p.channelId === ch.id)) {
             pending.push({ channelId: ch.id, pts: ch.pts });
             await this.put("pending-channel-diff", pending);
@@ -3064,15 +3185,20 @@ export class MtProtoState {
         }
         if (!ch.pts || msg.pts > ch.pts) { ch.pts = msg.pts; changed = true; }
       }
-      // Seen is marked only after the job is durably enqueued below,
-      // so a failure here retries instead of losing the post.
+      // Per-channel watermark replaces per-post seen rows for singles:
+      // id <= lastAccepted/lastDelivered was already handled. Albums
+      // are the exception (parts can arrive out of order / incomplete)
+      // and deleted-post tombstones still use seen rows.
+      if (!msg.groupedId
+          && msg.id <= Math.max(ch.lastAcceptedId || 0,
+            ch.lastDeliveredId || 0)) continue;
       if (this.isSeen(ch.id, msg.id)) continue;
       if (queued.has(`${ch.id}:${msg.id}`)) continue;
       // Published before the resume baseline (i.e. while monitoring
       // was off): never transfer. Mark seen + advance the accepted
       // watermark so sweep/history recovery does not revisit it.
       if (baselineSec && msg.date && msg.date < baselineSec) {
-        this.markSeen(ch.id, msg.id);
+        if (msg.groupedId) this.markSeen(ch.id, msg.id);
         if (msg.id > (ch.lastAcceptedId || 0)) {
           ch.lastAcceptedId = msg.id;
           changed = true;
@@ -3124,7 +3250,7 @@ export class MtProtoState {
           channelId: group.ch.id, title: group.ch.title, username: group.ch.username || null, messages: group.messages,
         });
         await this.noteAccepted(group.ch.id, group.messages);
-        for (const m of group.messages) this.markSeen(group.ch.id, m.id);
+        // No per-post seen row: watermark + queued/delivered dedupe.
       }
     }
   }
@@ -3172,7 +3298,7 @@ export class MtProtoState {
       })));
     }
     if (caughtUp) return true;
-    const pending = await this.get("pending-history-recovery", []);
+    const pending = await this.cachedKv("pending-history-recovery", []);
     const item = { channelId: ch.id, stopAfterId, sinceTs, offsetId: offset };
     const idx = pending.findIndex((x) => String(x.channelId) === String(ch.id));
     if (idx >= 0) pending[idx] = item; else pending.push(item);
@@ -3180,7 +3306,7 @@ export class MtProtoState {
     return false;
   }
   async historyRecoveryStep() {
-    const pending = await this.get("pending-history-recovery", []);
+    const pending = await this.cachedKv("pending-history-recovery", []);
     if (!pending.length) return false;
     const item = pending[0];
     const channels = await this.channels();
@@ -3197,7 +3323,7 @@ export class MtProtoState {
     } catch (err) {
       // Cursor must survive transient RPC failures; dedupe makes a
       // replayed page harmless.
-      const again = await this.get("pending-history-recovery", []);
+      const again = await this.cachedKv("pending-history-recovery", []);
       if (!again.some((x) => String(x.channelId) === String(item.channelId))) {
         again.push({ ...item, readyAt: Date.now() + 60_000 });
         await this.put("pending-history-recovery", again);
@@ -3380,7 +3506,7 @@ export class MtProtoState {
           // hide more post-baseline posts behind it (long resync
           // delay): recover those from history, baseline-bounded.
           if (messages.length >= 100 && !before.length) {
-            const pending = await this.get("pending-history-recovery", []);
+            const pending = await this.cachedKv("pending-history-recovery", []);
             const pItem = { channelId: ch.id, stopAfterId: 0,
               sinceTs: baselineSec, offsetId: 0 };
             const idx = pending.findIndex((x) =>
@@ -3445,9 +3571,10 @@ export class MtProtoState {
       await this.put("mtproto-state", mt);
       await this.saveSettings(settings);
       console.error("monitoring resync failed", text.slice(0, 160));
+      if (/transport|timeout|closed/i.test(text)) this.dropMonitorConnection(conn);
       return true;
     } finally {
-      if (conn) conn.close();
+      // Persistent monitor connection: keep for the next check.
     }
   }
 
@@ -3551,17 +3678,23 @@ export class MtProtoState {
         next.backoffUntil = Date.now() + backoff;
       }
       console.error("monitor failed", next.error, "streak", next.errorStreak);
+      if (/transport|timeout|closed/i.test(next.error)) {
+        this.dropMonitorConnection(conn);
+      }
     }
-    if (conn) conn.close();
+    // Persistent monitor connection stays open for the next check.
     next.rpcMs = Math.round(performance.now() - started);
     const current = await this.mt();
     const merged = { ...current, ...next };
     this.mtMem = merged;
-    // Rows-written budget: persist state at most once a minute unless
-    // pts/qts/error changed (those are the durable bits).
-    if (merged.pts !== current.pts || merged.qts !== current.qts
-        || merged.error !== current.error
-        || Date.now() - this.mtPersistAt > 60_000) {
+    // Checkpoint monitor state every ~5 min. pts/qts alone do not
+    // force a write: after a restart recent posts are rechecked and
+    // watermark/delivered/queued dedupe prevents duplicates. Errors,
+    // flood/backoff and pending slices persist immediately.
+    if (merged.error !== current.error || merged.slicePending
+        || merged.floodUntil !== current.floodUntil
+        || merged.backoffUntil !== current.backoffUntil
+        || Date.now() - this.mtPersistAt > MT_STATE_FLUSH_MS) {
       this.mtPersistAt = Date.now();
       await this.put("mtproto-state", merged);
     }
@@ -3592,18 +3725,30 @@ export class MtProtoState {
     const conn = sharedConn || await this.openMonitorConnection();
     let changed = false;
     try {
-      for (const ch of batch) {
-        let diff;
-        try {
-          // pts=1 yields channelDifferenceTooLong with dialog pts +
-          // recent messages, which initializes a never-synced channel.
-          diff = await conn.call(
-            encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts || 1, 100),
-            { decode: parseChannelDifference, timeoutMs: 25_000 });
-        } catch (err) {
-          if (/FLOOD/.test(String(err.message))) break;
+      // Fetch first differences in parallel waves (cap 4) on the one
+      // persistent connection; process sequentially in batch order so
+      // enqueue/pts writes stay ordered and nothing is missed.
+      const fetched = [];
+      for (let i = 0; i < batch.length; i += SWEEP_PARALLEL) {
+        const wave = batch.slice(i, i + SWEEP_PARALLEL);
+        fetched.push(...await Promise.all(wave.map(async (ch) => {
+          try {
+            // pts=1 yields channelDifferenceTooLong with dialog pts +
+            // recent messages, which initializes a never-synced channel.
+            const diff = await conn.call(
+              encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts || 1, 100),
+              { decode: parseChannelDifference, timeoutMs: 25_000 });
+            return { ch, diff };
+          } catch (err) { return { ch, err }; }
+        })));
+        if (fetched.some((f) => f.err && /FLOOD/.test(String(f.err.message)))) break;
+      }
+      for (const { ch, diff: firstDiff, err: fetchErr } of fetched) {
+        if (fetchErr) {
+          if (/FLOOD/.test(String(fetchErr.message))) break;
           continue;
         }
+        let diff = firstDiff;
         if (diff.kind === "tooLong") {
           // Burst-safe recovery: never cap at N posts. A channel that
           // was already synced recovers everything newer than the last
@@ -3631,7 +3776,7 @@ export class MtProtoState {
           }
           if (mayHaveMore) {
             // Recovery walks all pages and enqueues oldest-first.
-            const pending = await this.get("pending-history-recovery", []);
+            const pending = await this.cachedKv("pending-history-recovery", []);
             const item = { channelId: ch.id, stopAfterId, sinceTs, offsetId: 0 };
             const idx = pending.findIndex((x) => String(x.channelId) === String(ch.id));
             if (idx >= 0) pending[idx] = item; else pending.push(item);
@@ -3672,7 +3817,7 @@ export class MtProtoState {
         }
       }
     } finally {
-      if (!sharedConn) conn.close();
+      // Persistent monitor connection: never close here.
       if (changed) {
         const fresh = await this.channels();
         const ptsById = new Map(batch.map((c) => [String(c.id), c.pts]));
@@ -3685,7 +3830,7 @@ export class MtProtoState {
   }
 
   async channelDifferenceStep() {
-    const pending = await this.get("pending-channel-diff", []);
+    const pending = await this.cachedKv("pending-channel-diff", []);
     if (!pending.length) return false;
     const item = pending[0];
     const channels = await this.channels();
@@ -4237,11 +4382,8 @@ export class MtProtoState {
               file.done = true; break;
             }
           }
-          const batchMs = Math.max(1, Date.now() - batchStart);
-          console.log("download batch", job.id,
-            `${(batchBytes / 1048576).toFixed(1)}MB`, `${batchMs}ms`,
-            `${(batchBytes / 1048576 / (batchMs / 1000)).toFixed(2)}MB/s`,
-            `total ${file.downloaded + dlBufBytes}/${file.size}`);
+          // No per-MB/batch download log (observability budget);
+          // delivery logs already mark job completion.
         }
       }
       if (file.done || dlBufBytes >= DOWNLOAD_FLUSH_BYTES
@@ -5960,8 +6102,12 @@ export class MtProtoState {
       // retries and anything that queued behind an earlier lane job.
       await this.flushRelayAlbums().catch((err) =>
         console.error("relay album flush failed", String((err && err.message) || err)));
+      // Bale poll runs concurrently with the relay lane below instead
+      // of serially before it; awaited before job selection.
+      const balePollPromise = this.pollBaleUpdates().catch((err) =>
+        console.error("bale poll failed", String((err && err.message) || err)));
       {
-        const baleDownUntil0 = await this.get("bale-down-until", 0);
+        const baleDownUntil0 = await this.cachedKv("bale-down-until", 0);
         const relayJobs = (await this.listJobs())
           .filter((j) => j.kind === "group-relay"
             && (j.readyAt || 0) <= Date.now()
@@ -5978,10 +6124,7 @@ export class MtProtoState {
           await this.processRelayNow(j);
         }
       }
-      // Bale commands/callbacks via outbound polling (webhook delivery
-      // is blocked at the edge); throttled inside pollBaleUpdates.
-      await this.pollBaleUpdates().catch((err) =>
-        console.error("bale poll failed", String((err && err.message) || err)));
+      await balePollPromise;
       if (!(await this.get("parked-recovery-v2-offset", false))) {
         await this.put("parked-recovery-v2-offset", true);
         await this.recoverParked().catch((err) =>
@@ -5998,7 +6141,7 @@ export class MtProtoState {
       const [settings, channels, s, jobs, baleDownUntil, readPending] =
         await Promise.all([
           this.settings(), this.channels(), this.mt(), this.listJobs(),
-          this.get("bale-down-until", 0), this.get("read-pending", {})]);
+          this.cachedKv("bale-down-until", 0), this.readPending()]);
       const now = Date.now();
       const baleDown = baleDownUntil > now;
       // Per-channel order: an upload may not overtake an earlier
@@ -6052,7 +6195,7 @@ export class MtProtoState {
       } else if (s.slicePending && settings.monitoring && resyncAccountDone
           && !floodBlocked) await this.monitor();
       else if (settings.monitoring && resyncAccountDone
-          && await this.get("pending-channel-diff", [])
+          && await this.cachedKv("pending-channel-diff", [])
         .then((p) => p.length && (p[0].readyAt || 0) <= now)) {
         try { await this.channelDifferenceStep(); }
         catch (err) {
@@ -6060,7 +6203,7 @@ export class MtProtoState {
             String(err && err.message || err));
           // Keep the pending item for a later retry instead of dropping
           // the recovery (and the posts behind it) on a transient error.
-          const pending = await this.get("pending-channel-diff", []);
+          const pending = await this.cachedKv("pending-channel-diff", []);
           if (pending.length) {
             pending[0].readyAt = Date.now() + 60_000;
             await this.put("pending-channel-diff", pending);
@@ -6070,7 +6213,7 @@ export class MtProtoState {
       else if (await this.get("channels-refresh", null)) {
         await this.channelRefreshStep();
       } else if (settings.monitoring && resyncAccountDone
-          && await this.get("pending-history-recovery", [])
+          && await this.cachedKv("pending-history-recovery", [])
         .then((p) => p.length && (p[0].readyAt || 0) <= now)) {
         await this.historyRecoveryStep().catch((err) =>
           console.error("history recovery failed", String(err && err.message || err)));
@@ -6097,9 +6240,9 @@ export class MtProtoState {
         const [settings, channels, mt, after, pendingDiff, pendingHist, readPending, refresh] =
           await Promise.all([
             this.settings(), this.channels(), this.mt(), this.listJobs(),
-            this.get("pending-channel-diff", []),
-            this.get("pending-history-recovery", []),
-            this.get("read-pending", {}),
+            this.cachedKv("pending-channel-diff", []),
+            this.cachedKv("pending-history-recovery", []),
+            this.readPending(),
             this.get("channels-refresh", null)]);
         const now = Date.now();
         let delay;
@@ -6187,6 +6330,8 @@ export class MtProtoState {
            callback_data: "savedmon" }],
         [{ text: settings.monitoring ? "⏸ توقف مانیتورینگ" : "▶️ شروع مانیتورینگ", callback_data: "mon" },
          { text: "📊 وضعیت", callback_data: "st" }],
+        [{ text: settings.logsEnabled === false ? "🧾 لاگ‌ها: خاموش" : "🧾 لاگ‌ها: روشن",
+           callback_data: "logs" }],
         [{ text: "🔄 به‌روزرسانی لیست کانال‌ها", callback_data: "refresh" }],
         [{ text: "❓ راهنما", callback_data: "help" }],
       ]},
@@ -6385,7 +6530,8 @@ export class MtProtoState {
       `فاصله بررسی: ${settings.monitoring && locked ? "هر ۱۰ ثانیه" : "هر ۵۵ ثانیه"}\n` +
       `آخرین بررسی: ${s.lastCheck ? new Date(s.lastCheck).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) : "—"}\n` +
       `آخرین بررسی موفق: ${s.lastOkAt ? new Date(s.lastOkAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) : "—"}\n` +
-      `صف ارسال: ${jobs.length} پست\n` + limitLines +
+      `صف ارسال: ${jobs.length} پست\n` +
+      `لاگ‌ها: ${settings.logsEnabled === false ? "🔴 خاموش" : "🟢 روشن"}\n` + limitLines +
       `رله گروه‌ها: ${(await this.groupRoutes()).filter((r) => r.enabled).length} مسیر روشن` +
       `${this.tgBotConfigured() ? "" : " (ربات تلگرام ست نشده)"}\n` +
       ((await this.get("bale-outage", null))
@@ -6927,6 +7073,12 @@ export class MtProtoState {
         : "مانیتورینگ خاموش شد";
       view = this.mainMenu(settings, channels, routes);
       if (settings.monitoring) await this.alarmAt(Date.now() + 100);
+    } else if (parts[0] === "logs") {
+      settings.logsEnabled = settings.logsEnabled === false;
+      setAppLogsEnabled(settings.logsEnabled);
+      await this.saveSettings(settings, true);
+      toast = settings.logsEnabled ? "لاگ‌ها روشن شد" : "لاگ‌ها خاموش شد";
+      view = this.mainMenu(settings, channels, routes);
     } else if (parts[0] === "st") {
       view = { text: await this.statusText(true),
         markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "m" }]] } };
@@ -6939,7 +7091,7 @@ export class MtProtoState {
         // A never-configured channel locks with zip OFF (the default);
         // an explicit zip choice survives unlock/relock.
         if (c.locked && !c.zipConfigured) c.zip = false;
-        await this.saveChannels(channels);
+        await this.saveChannels(channels, true);
         toast = c.locked ? `🔒 «${trunc(c.title, 30)}» قفل شد` : `🔓 «${trunc(c.title, 30)}» باز شد`;
         view = parts[4] === "s"
           ? this.channelSettings(c, Number(parts[2]) || 0, parts[3] === "1")
@@ -6954,7 +7106,7 @@ export class MtProtoState {
       if (c) {
         c.zip = !this.zipEnabled(c);
         c.zipConfigured = true;
-        await this.saveChannels(channels);
+        await this.saveChannels(channels, true);
         toast = c.zip ? "زیپ روشن شد" : "زیپ خاموش شد";
         view = this.channelSettings(c, Number(parts[2]) || 0, parts[3] === "1");
       }
@@ -6962,7 +7114,7 @@ export class MtProtoState {
       const c = findChannel(parts[1]);
       if (c) {
         c.shareToOthers = c.shareToOthers === false;
-        await this.saveChannels(channels);
+        await this.saveChannels(channels, true);
         toast = c.shareToOthers
           ? "ارسال به گیرنده‌ها روشن شد" : "ارسال به گیرنده‌ها خاموش شد؛ فقط خودت می‌گیری";
         view = this.recipientsChannelsView(channels, Number(parts[2]) || 0);
@@ -6971,7 +7123,7 @@ export class MtProtoState {
       const c = findChannel(parts[1]);
       if (c) {
         c.capMB = Number(parts[2]) || DEFAULT_CAP_MB;
-        await this.saveChannels(channels);
+        await this.saveChannels(channels, true);
         toast = `سقف حجم ${c.capMB}MB شد`;
         view = this.channelSettings(c, Number(parts[3]) || 0, parts[4] === "1");
       }
@@ -7167,7 +7319,8 @@ export class MtProtoState {
   // unreliable here, so the DO pulls updates itself every few seconds.
   async pollBaleUpdates(force = false) {
     const now = Date.now();
-    const pollGap = this.balePollGapMs || 2_000;
+    const pollGap = balePollIntervalMs(now, this.balePollFastUntil,
+      this.balePollGapMs || 2_000);
     if (!force && this.lastBalePoll && now - this.lastBalePoll < pollGap) return;
     this.lastBalePoll = now;
     let offset = await this.get("bale-update-offset", 0);
@@ -7188,6 +7341,10 @@ export class MtProtoState {
         return;
       }
       this.balePollGapMs = 2_000;
+      // Poll found updates: webhook may be missing deliveries, so
+      // stay in fast-poll mode for a window. A fresh webhook delivery
+      // (see /bale route) clears this back to 5-minute polling.
+      this.balePollFastUntil = Date.now() + BALE_POLL_FAST_WINDOW_MS;
       for (const update of updates) {
         if (typeof update.update_id === "number") {
           offset = Math.max(offset, update.update_id + 1);
@@ -7243,7 +7400,7 @@ export class MtProtoState {
       lastRelay, lastTgUpdate] = await Promise.all([
       this.listJobs(), this.get("last-delivery", null),
       this.get("last-job-error", null), this.channels(), this.settings(),
-      this.get("bale-outage", null), this.get("read-pending", {}),
+      this.get("bale-outage", null), this.readPending(),
       this.listKv({ prefix: "parked:" }),
       this.get("channels-refresh", null),
       this.get("channels-refresh-result", null), this.groupRoutes(),
@@ -7289,6 +7446,7 @@ export class MtProtoState {
       groupRoutesEnabled: routes.filter((r) => r.enabled).length,
       tgBotConfigured: this.tgBotConfigured(),
       deferMedia: !!settings.deferMedia,
+      logsEnabled: settings.logsEnabled !== false,
       savedMonitoring: !!settings.savedMonitoring,
       savedIntervalMs: settings.savedMonitoring ? 10_000 : MONITOR_SLOW_MS,
       savedLastCheckAt: (this.savedCheckMem || settings.savedCheckAt)
@@ -7361,7 +7519,7 @@ export class MtProtoState {
           readyAt: j.readyAt ? new Date(j.readyAt).toISOString() : null,
           attempts: j.attempts || 0, error: j.error || null,
         })),
-      pendingChannelDiff: await this.get("pending-channel-diff", []),
+      pendingChannelDiff: await this.cachedKv("pending-channel-diff", []),
     };
     if (msgId) {
       try {
@@ -7424,6 +7582,8 @@ export class MtProtoState {
     }
     if (url.pathname === "/tick") { await this.tick(); return Response.json({ ok: true }); }
     if (url.pathname === "/bale" && request.method === "POST") {
+      this.lastBaleWebhookAt = Date.now();
+      this.balePollFastUntil = 0; // webhook proven healthy: slow poll
       const update = await request.json().catch(() => null);
       if (update) {
         try { await this.handleBaleUpdate(update); }
@@ -7575,6 +7735,7 @@ export class MtProtoState {
       await this.ctx.storage.put("settings", settings);
       this.settingsMem = settings;
       this.channelsMem = null;
+      this.jobsMem = null; this.kvMem.clear(); this.readPendingMem = null;
       await this.ctx.storage.put("state-imported", true);
       await this.ctx.storage.put("seeded", true);
       return Response.json({ ok: true, kv: kvCount, seen: seenCount });

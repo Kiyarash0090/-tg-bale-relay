@@ -1,7 +1,7 @@
 # MTProto relay Worker (Bale-controlled).
 # Separate from wrangler.toml (the legacy Bot API relay,
 # which needs KV + RunnerQueue/MessageQueue). This config is exactly the
-# resources: one Worker, one Durable Object class, one 1-minute cron,
+# resources: one Worker, one Durable Object class, one 5-minute cron (alarm chain is primary),
 # secrets MT_SESSION + TG_API_ID + BALE_BOT_TOKEN + BALE_ADMIN_ID +
 # TG_BOT_TOKEN (separate Telegram relay bot) + optional
 # CF_ANALYTICS_TOKEN (Account Analytics Read only) + CF_ACCOUNT_ID
@@ -24,7 +24,7 @@ tag = "v1"
 new_sqlite_classes = ["MtProtoState"]
 
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]
 
 [vars]
 MTPROTO_ENABLED = "true"
