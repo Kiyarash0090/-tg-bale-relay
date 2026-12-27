@@ -387,9 +387,8 @@ export function jobRank(job) {
   // large file transfer instead of waiting behind it.
   return jobEstimatedBytes(job) > PART ? 3 : 2;
 }
-// Grouped document album: try Bale sendMediaGroup with document
-// items; if Bale does not support that, files go individually and
-// consecutively (never zipped just for being an album).
+// Grouped document album: files go individually and consecutively
+// from the start (never zipped just for being an album).
 export function isDocumentAlbumFiles(files) {
   return Array.isArray(files) && files.length > 1
     && !isAlbumFiles(files)
@@ -4251,9 +4250,8 @@ export class MtProtoState {
     job.isAlbum = isAlbumFiles(files) && !specials.length && !isApk
       && !job.forceEncrypted;
     if (job.isAlbum) job.mode = "direct";
-    // Document/mixed grouped album stays individual files (media
-    // group if Bale accepts document items, else consecutive
-    // singles), even if the channel zip toggle is on.
+    // Document/mixed grouped album stays individual consecutive
+    // files, even if the channel zip toggle is on.
     const groupedAlbum = (job.messages || []).some((m) => m.groupedId);
     job.isDocAlbum = groupedAlbum && !specials.length && !isApk
       && isDocumentAlbumFiles(files);
@@ -5901,64 +5899,6 @@ export class MtProtoState {
     }
     // direct / sticker mode
     const files = job.files;
-    // Document album: try one Bale media group of document items
-    // (caption once, on the first item). If Bale does not support
-    // document media groups, remember that and fall through to
-    // individual consecutive sends in the same burst — never zip.
-    if (job.isDocAlbum && !job.docAlbumFallback
-        && !this.docMediaGroupUnsupported
-        && !(job.fileIdx || 0) && !(job.partIdx || 0)
-        && files.every((f) => (f.size || 0) <= BALE_UPLOAD_SAFE_BYTES)) {
-      const groups = fanoutAlbumGroups(files);
-      if (groups) {
-        try {
-          for (let g = job.docAlbumGroupIdx || 0; g < groups.length; g++) {
-            const group = groups[g];
-            if (group.length === 1) throw new Error("single-item group");
-            const form = new FormData();
-            form.append("chat_id", this.adminId());
-            const media = [];
-            for (let j = 0; j < group.length; j++) {
-              const i = group[j]; const f = files[i];
-              const data = job.stage === "stream"
-                ? await this.downloadRange(job, i, 0, f.size)
-                : this.readRange(job, i, 0, f.size);
-              form.append(`file${j}`, new Blob([data],
-                { type: f.mime || "application/octet-stream" }), f.fileName);
-              media.push({ type: "document", media: `attach://file${j}`,
-                ...(g === 0 && j === 0
-                  ? { caption: this.captionFor(job) } : {}) });
-            }
-            form.append("media", JSON.stringify(media));
-            const result = await this.bale("sendMediaGroup", null, form);
-            await this.recordDelivery(job, "sendMediaGroup(document)", result);
-            job.docAlbumGroupIdx = g + 1;
-            job.attempts = 0;
-            await this.saveJob(job, true);
-          }
-          job.needsDeleteFollowup = true;
-          return this.finishUpload(job);
-        } catch (err) {
-          if (classifyBaleError(err) === "transient") throw err;
-          console.error("bale document media group rejected, individual",
-            String((err && err.message) || err).slice(0, 140));
-          this.docMediaGroupUnsupported = true;
-          job.docAlbumFallback = true;
-          // Groups already delivered stay delivered; individual
-          // sends resume after them, caption only on the very
-          // first file of the album.
-          const doneGroups = groups.slice(0, job.docAlbumGroupIdx || 0);
-          job.fileIdx = doneGroups.reduce((a, g) => a + g.length, 0);
-          job.partIdx = 0;
-          await this.saveJob(job, true);
-          if ((job.fileIdx || 0) >= files.length) {
-            job.needsDeleteFollowup = true;
-            return this.finishUpload(job);
-          }
-          return false;
-        }
-      }
-    }
     // Album: slice into sendMediaGroup groups (<=10 items,
     // <=19MB total each) so a large album never degrades to
     // singles. Progress per group persists; caption on first
