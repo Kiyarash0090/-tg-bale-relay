@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "tail": "wrangler tail"
+    "dev": "wrangler dev -c wrangler.mtproto.toml",
+    "deploy": "wrangler deploy -c wrangler.mtproto.toml",
+    "tail": "wrangler tail -c wrangler.mtproto.toml"
   },
   "devDependencies": {
     "wrangler": "^4.157.0"

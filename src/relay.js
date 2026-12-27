@@ -7,6 +7,9 @@
 // Pure functions only — no env, no fetch — so they are unit-testable.
 
 export const TG_BOT_FILE_LIMIT = 20 * 1024 * 1024; // Bot API getFile cap
+// Bale bot upload cap is 20MB; stay under decimal 20,000,000 with
+// multipart overhead margin for any single file/request.
+export const BALE_UPLOAD_SAFE_BYTES = 19_000_000;
 export const TG_BOT_SEND_LIMIT = 50 * 1024 * 1024; // Bot API upload cap
 export const RELAY_ALBUM_DELAY_MS = 1_200; // album grouping window
 
@@ -661,5 +664,5 @@ export function isTooBigForBotApi(size, direction) {
   // tg2bale downloads through the TG bot (20MB getFile cap);
   // bale2tg uploads through the TG bot (50MB send cap).
   if (!size) return false;
-  return direction === "tg2bale" ? size > TG_BOT_FILE_LIMIT : size > TG_BOT_SEND_LIMIT;
+  return direction === "tg2bale" ? size > BALE_UPLOAD_SAFE_BYTES : size > TG_BOT_SEND_LIMIT;
 }

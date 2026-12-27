@@ -35,7 +35,7 @@ import { createAuthKey } from "./authkey.js";
 import {
   pairRoute, findRouteByTg, findRouteByBale, routeLabel, isBotAuthored,
   commandOf, isGroupChat, composeRelayBody, pickBotMedia, classifyTgError,
-  isTooBigForBotApi, TG_BOT_FILE_LIMIT, RELAY_ALBUM_DELAY_MS,
+  isTooBigForBotApi, TG_BOT_FILE_LIMIT, BALE_UPLOAD_SAFE_BYTES, RELAY_ALBUM_DELAY_MS,
   pickBotSpecial, specialPayload, specialFallbackText,
   parseTelegramPostLink, renderTemplate, idReplyText, relaySendAttempts,
   DEFAULT_HEADER_TEMPLATE, DEFAULT_FORWARD_TEMPLATE,
@@ -297,7 +297,7 @@ export class MtProtoState {
     if (force || Date.now() - (this.settingsPersistAt || 0) > 10_000) {
       this.settingsPersistAt = Date.now();
       this.settingsDirty = false;
-      await this.saveSettings(settings);
+      await this.put("settings", settings);
     } else this.settingsDirty = true;
   }
   async saveChannels(channels, force = false) {
@@ -305,7 +305,7 @@ export class MtProtoState {
     if (force || Date.now() - (this.channelsPersistAt || 0) > 10_000) {
       this.channelsPersistAt = Date.now();
       this.channelsDirty = false;
-      await this.saveChannels(channels);
+      await this.put("channels", channels);
     } else this.channelsDirty = true;
   }
   async flushBatchedState(force = false) {
@@ -692,6 +692,21 @@ export class MtProtoState {
 
   // ---------- Bale API ----------
   async bale(method, payload, form) {
+    if (!this.env.BALE_BOT_TOKEN) {
+      const err = new Error(`bale ${method}: BALE_BOT_TOKEN not set`);
+      err.baleMethod = method; err.baleStatus = 0; // transient: queue waits
+      throw err;
+    }
+    if (form) {
+      let total = 0;
+      for (const v of form.values()) if (v instanceof Blob) total += v.size;
+      if (total > BALE_UPLOAD_SAFE_BYTES) {
+        const err = new Error(
+          `bale ${method}: upload ${total} bytes exceeds 20MB bot cap`);
+        err.baleMethod = method; err.baleStatus = 413;
+        throw err;
+      }
+    }
     const url = `${BALE_API}/bot${this.env.BALE_BOT_TOKEN}/${method}`;
     const init = form
       ? { method: "POST", body: form }
@@ -1426,8 +1441,7 @@ export class MtProtoState {
         file.tooBig = true; file.done = true; return;
       }
       const data = await this.downloadBotFile(job.direction, file);
-      if (isTooBigForBotApi(data.length, job.direction)
-          && job.direction === "bale2tg") {
+      if (isTooBigForBotApi(data.length, job.direction)) {
         file.tooBig = true;
       } else {
         this.storeChunk(job, idx, 0, data);
@@ -1565,9 +1579,23 @@ export class MtProtoState {
       }
     } else if (files.length > 1
         && files.every((f) => f.kind === "photo" || f.kind === "video")) {
-      // Album as one media group (max 10 per group).
-      for (let start = 0; start < files.length; start += 10) {
-        const slice = files.slice(start, start + 10);
+      // Album as media groups: max 10 per group and, for Bale, total
+      // blob bytes per request under the 20MB bot upload cap.
+      const albumSlices = [];
+      {
+        let cur = [], curBytes = 0;
+        for (const f of files) {
+          const sz = f.size || 0;
+          if (cur.length && (cur.length >= 10
+              || (destIsBale && curBytes + sz > BALE_UPLOAD_SAFE_BYTES))) {
+            albumSlices.push(cur); cur = []; curBytes = 0;
+          }
+          cur.push(f); curBytes += sz;
+        }
+        if (cur.length) albumSlices.push(cur);
+      }
+      for (let start = 0; start < albumSlices.length; start++) {
+        const slice = albumSlices[start];
         const form = new FormData();
         form.append("chat_id", job.destChat);
         const media = slice.map((f, i) => {
@@ -2871,7 +2899,7 @@ export class MtProtoState {
       job.shareToOthers = false;
       job.hasSticker = meta.kind === "sticker";
       const isApk = /\.apk$/i.test(meta.filename || "");
-      job.mode = (size > 20 * 1048576 || isApk) && !job.hasSticker
+      job.mode = (size > BALE_UPLOAD_SAFE_BYTES || isApk) && !(job.hasSticker && size <= BALE_UPLOAD_SAFE_BYTES)
         ? "zip" : "direct";
       if (job.hasSticker) {
         job.captionFollowUp = job.caption;
@@ -3702,7 +3730,8 @@ export class MtProtoState {
     const files = job.files;
     const album = !job.albumFallback && files.length > 1 &&
       files.every((f) => !f.sticker && (f.kind === "photo" || f.kind === "video" || f.isVideo)) &&
-      files.every((f) => f.size <= PART);
+      files.every((f) => f.size <= PART) &&
+      files.reduce((a, f) => a + (f.size || 0), 0) <= BALE_UPLOAD_SAFE_BYTES;
     if (album && !job.partIdx) {
       const form = new FormData();
       form.append("chat_id", this.adminId());
@@ -3743,7 +3772,7 @@ export class MtProtoState {
     if ((job.fileIdx || 0) >= files.length) { job.fileIdx = 0; job.partIdx = 0; }
     const file = files[job.fileIdx || 0];
     if (!file) { await this.deleteJob(job); return true; }
-    const partCount = file.sticker ? 1 : Math.max(1, Math.ceil(file.size / PART));
+    const partCount = file.sticker && file.size <= BALE_UPLOAD_SAFE_BYTES ? 1 : Math.max(1, Math.ceil(file.size / PART));
     const start = job.partIdx * PART;
     const end = Math.min(file.size, start + PART);
     const data = this.readRange(job, job.fileIdx || 0, start, end);
@@ -3754,7 +3783,7 @@ export class MtProtoState {
     // We still try sendSticker first for webm and fall back on any
     // Bale rejection, so the sticker arrives either way.
     const attempts = [];
-    if (file.sticker) {
+    if (file.sticker && partCount === 1) {
       attempts.push({ method: "sendSticker", field: "sticker",
         label: `sendSticker(${file.stickerKind || "static"})` });
       if (file.stickerKind === "video" || file.stickerKind === "animated") {
@@ -6233,6 +6262,57 @@ export class MtProtoState {
       return Response.json({ ok: true, routes,
         tgBotConfigured: this.tgBotConfigured() });
     }
+    if (url.pathname === "/import-state" && request.method === "POST") {
+      // One-time database transfer from another account's DO export.
+      // Outer route is hash-gated by MT_SESSION; refuses to overwrite
+      // a state that was already imported/seeded with channels.
+      if (await this.get("state-imported", false)) {
+        const existing = await this.get("channels", []);
+        if (Array.isArray(existing) && existing.length) {
+          return new Response("already imported", { status: 403 });
+        }
+        // Previous import raced a monitor tick that overwrote the
+        // imported channels with the empty in-memory list; allow retry.
+      }
+      const body = await request.json().catch(() => null);
+      if (!body || typeof body.kv !== "object" || !body.kv) {
+        return new Response("bad import", { status: 400 });
+      }
+      const entries = Object.entries(body.kv).filter(([key]) =>
+        key !== "quota-writes" && key !== "dc-auth"
+        && !key.startsWith("bench-"));
+      // Batch puts: hundreds of individual puts in one invocation
+      // exceed the DO output/CPU budget and drop the connection.
+      for (let i = 0; i < entries.length; i += 40) {
+        await this.ctx.storage.put(
+          Object.fromEntries(entries.slice(i, i + 40)));
+      }
+      const kvCount = entries.length;
+      let seenCount = 0;
+      if (Array.isArray(body.seen)) {
+        this.ctx.storage.transactionSync(() => {
+          for (const [k, ts] of body.seen) {
+            this.sqlExec("INSERT OR IGNORE INTO seen (k, ts) VALUES (?, ?)",
+              String(k), Number(ts) || Date.now());
+            seenCount++;
+          }
+        });
+      }
+      // Start paused on the new account: no duplicate monitoring with
+      // the old Worker and no backlog flood. Owner resumes in Bale;
+      // baseline logic then skips the transfer window.
+      const settings = await this.get("settings", { monitoring: true });
+      settings.monitoring = false;
+      settings.savedMonitoring = false;
+      settings.monitoringBaselineAt = Date.now();
+      settings.savedBaselineAt = Date.now();
+      await this.ctx.storage.put("settings", settings);
+      this.settingsMem = settings;
+      this.channelsMem = null;
+      await this.ctx.storage.put("state-imported", true);
+      await this.ctx.storage.put("seeded", true);
+      return Response.json({ ok: true, kv: kvCount, seen: seenCount });
+    }
     if (url.pathname === "/seed" && request.method === "POST") {
       if (await this.get("seeded", false)) return new Response("already seeded", { status: 403 });
       const body = await request.json().catch(() => null);
@@ -6290,6 +6370,13 @@ export default {
     if (!seedPathCache) seedPathCache = `/seed/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
     if (url.pathname === seedPathCache && request.method === "POST") {
       return stub.fetch("https://mtproto-state/seed", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: await request.text(),
+      });
+    }
+    const importPath = `/import-state/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
+    if (url.pathname === importPath && request.method === "POST") {
+      return stub.fetch("https://mtproto-state/import-state", {
         method: "POST", headers: { "content-type": "application/json" },
         body: await request.text(),
       });
