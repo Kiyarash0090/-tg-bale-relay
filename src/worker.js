@@ -81,6 +81,20 @@ const QUOTA_RESCUE_LARGE_BYTES = 19_000_000; // >70%: defer above Bale cap size
 const QUOTA_RESCUE_SMALL_BYTES = 5 * 1024 * 1024; // >90%: only <=5MB media now
 const STREAM_PART = PART; // 15MiB download->upload streaming part
 const ALBUM_MEMORY_CAP = BALE_UPLOAD_SAFE_BYTES; // never hold >19MB album in RAM
+// upload.getFile requires offset and limit divisible by 1024 (and in
+// precise mode limit must divide offset). Arbitrary byte ranges
+// (zip segment boundaries) align DOWN to 1024 and discard the prefix.
+export function alignedGetFileSpecs(start, end) {
+  const specs = [];
+  let offset = Math.floor(start / 1024) * 1024;
+  while (offset < end) {
+    let limit = CHUNK;
+    while (limit > 1024 && offset % limit !== 0) limit /= 2;
+    specs.push({ offset, limit });
+    offset += limit;
+  }
+  return specs;
+}
 export function concatBytes(parts) {
   const total = parts.reduce((a, x) => a + x.length, 0);
   const out = new Uint8Array(total);
@@ -3540,12 +3554,24 @@ export class MtProtoState {
         // Build the next batch of chunk specs. Precise getFile: limit
         // must divide offset (and be a multiple of 1024), else rpc 400
         // LIMIT_INVALID; shrink the first chunk until it divides.
+        if (!dlBufBytes && file.downloaded % 1024 !== 0 && !file.done) {
+          // Resume offset must be 1024-aligned for getFile; step back
+          // to the boundary and recompute CRC over stored bytes.
+          const aligned = Math.floor(file.downloaded / 1024) * 1024;
+          let crc = 0;
+          for (let p = 0; p < aligned; p += 4 * 1024 * 1024) {
+            crc = crcUpdate(crc, this.readRange(job, job.fileIdx, p,
+              Math.min(aligned, p + 4 * 1024 * 1024)));
+          }
+          file.downloaded = aligned; file.crc = crc;
+          await this.saveJob(job, true);
+        }
         const specs = [];
         let offset = file.downloaded + dlBufBytes;
         while (specs.length < DOWNLOAD_PARALLEL
             && (!file.size || offset < file.size)) {
           let limit = CHUNK;
-          while (offset % limit !== 0) limit /= 2;
+          while (limit > 1024 && offset % limit !== 0) limit /= 2;
           specs.push({ offset, limit });
           offset += limit;
           if (!file.size) break; // unknown size: one chunk, learn EOF
@@ -3877,12 +3903,15 @@ export class MtProtoState {
       return data;
     }
     const parts = [];
-    let offset = start;
+    // Align down to a 1024 boundary; discard the prefix bytes.
+    // (Previously an arbitrary zip-segment offset shrank limit below
+    // 1024 and Telegram answered rpc 400 OFFSET_INVALID.)
+    let offset = Math.floor(start / 1024) * 1024;
+    let skip = start - offset;
     let refreshes = 0;
     while (offset < end) {
       let limit = CHUNK;
-      while (offset % limit !== 0) limit /= 2;
-      limit = Math.min(limit, Math.ceil((end - offset) / 1024) * 1024);
+      while (limit > 1024 && offset % limit !== 0) limit /= 2;
       let data;
       try {
         const pool = await this.downloadPool(file.dcId);
@@ -3896,10 +3925,10 @@ export class MtProtoState {
           await this.refreshFileReference(job, file).catch(() => {});
           continue;
         }
-        if (/FILE_REFERENCE_EXPIRED|FILE_REFERENCE_INVALID/.test(String(err.message))
+        if (/FILE_REFERENCE_EXPIRED|FILE_REFERENCE_INVALID|OFFSET_INVALID|LIMIT_INVALID/.test(String(err.message))
             && refreshes < 2) {
           refreshes++;
-          await this.refreshFileReference(job, file);
+          await this.refreshFileReference(job, file).catch(() => {});
           continue;
         }
         this.closeDownloadPool();
@@ -3907,10 +3936,15 @@ export class MtProtoState {
             && refreshes < 4) { refreshes++; continue; }
         throw err;
       }
-      if (!data.length) throw new Error("empty file chunk");
-      const take = data.subarray(0, Math.min(data.length, end - offset));
-      parts.push(take);
-      offset += take.length;
+      if (!data.length) {
+        if (offset + skip >= end) break;
+        throw new Error("empty file chunk");
+      }
+      const usable = data.subarray(Math.min(skip, data.length));
+      const take = usable.subarray(0, Math.min(usable.length, end - offset - skip));
+      if (take.length) parts.push(take);
+      offset += data.length;
+      skip = 0;
       if (data.length < limit && offset < end) {
         throw new Error("file range short read");
       }
@@ -4490,7 +4524,7 @@ export class MtProtoState {
       const baleClass = classifyBaleError(err);
       const tgClass = classifyTgError(err);
       const flood = /FLOOD_WAIT_(\d+)|retry after (\d+)/i.exec(job.error);
-      const telegramTransient = /FLOOD_WAIT|transport closed|websocket|timeout/i.test(job.error);
+      const telegramTransient = /FLOOD_WAIT|transport closed|websocket|timeout|OFFSET_INVALID|LIMIT_INVALID|file range short read|empty file chunk/i.test(job.error);
       console.error("job step failed", job.id, job.stage, job.mode || "-",
         baleClass || (telegramTransient ? "telegram-transient" : "other"), job.error);
       await this.put("last-job-error", {
@@ -4546,6 +4580,7 @@ export class MtProtoState {
       }
       if (telegramTransient) {
         job.transientAttempts = (job.transientAttempts || 0) + 1;
+        if (job.transientAttempts > 20) { await this.parkJob(job, err); return; }
         job.readyAt = Date.now() + (flood
           ? (Number(flood[1] || flood[2]) + 1) * 1000
           : Math.min(300_000, 5_000 * 2 ** Math.min(job.transientAttempts, 6)));
@@ -5316,8 +5351,8 @@ export class MtProtoState {
       // is blocked at the edge); throttled inside pollBaleUpdates.
       await this.pollBaleUpdates().catch((err) =>
         console.error("bale poll failed", String((err && err.message) || err)));
-      if (!(await this.get("parked-recovery-v1", false))) {
-        await this.put("parked-recovery-v1", true);
+      if (!(await this.get("parked-recovery-v2-offset", false))) {
+        await this.put("parked-recovery-v2-offset", true);
         await this.recoverParked().catch((err) =>
           console.error("parked recovery failed",
             String((err && err.message) || err)));
