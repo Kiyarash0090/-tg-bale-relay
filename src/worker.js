@@ -55,6 +55,7 @@ const CHUNK = 1024 * 1024; // MTProto download chunk (getFile max, % 1024 == 0)
 const DOWNLOAD_BURST_MS = 9_000; // parallel batches per alarm tick (<10s monitor cadence)
 const ALBUM_WAIT_MS = 2_500; // album grouping wait after last item
 const ALBUM_WAIT_MAX_MS = 6_000; // hard cap from first item (no reset creep)
+const CAPTION_HOLD_MS = 7_000; // captionless media: wait for late caption edit
 const DOWNLOAD_PARALLEL = 1; // sequential reused connection: 4.38MB/s measured;
 // 8 parallel getFile RPCs immediately trigger FLOOD_WAIT_1
 const UPLOAD_BURST_MS = 9_000; // Bale parts back-to-back per alarm tick
@@ -629,6 +630,30 @@ export function expandEntities(text, entities) {
 }
 export function expandedText(msg) {
   return expandEntities(msg && msg.text, msg && msg.entities);
+}
+// Late caption: channels sometimes post media captionless and add the
+// caption via edit 4-5s later. Fresh captionless media is held ~7s
+// from post time, then messages are re-fetched before prepare/send.
+export function isCaptionlessMedia(messages) {
+  const list = messages || [];
+  return list.some((m) => m && m.media)
+    && !list.some((m) => expandedText(m).trim());
+}
+export function captionHoldUntil(messages, now = Date.now()) {
+  if (!isCaptionlessMedia(messages)) return 0;
+  const newest = Math.max(0, ...(messages || []).map((m) => (m.date || 0) * 1000));
+  const until = (newest || now) + CAPTION_HOLD_MS;
+  return until > now ? until : 0;
+}
+export function captionFromMessages(messages) {
+  let caption = "";
+  for (const msg of messages || []) {
+    const text = expandedText(msg);
+    if (text && !caption) caption = text;
+    else if (text && text !== caption
+        && !caption.split("\n").includes(text)) caption += `\n${text}`;
+  }
+  return caption;
 }
 
 // ---------- Bale error classification ----------
@@ -3504,24 +3529,34 @@ export class MtProtoState {
             job.albumFirstAt = job.albumFirstAt || Date.now();
             job.readyAt = Math.min(Date.now() + ALBUM_WAIT_MS,
               job.albumFirstAt + ALBUM_WAIT_MAX_MS);
+            const hold = captionHoldUntil(job.messages);
+            if (hold) {
+              job.captionHoldUntil = hold;
+              job.readyAt = Math.max(job.readyAt, hold);
+            } else delete job.captionHoldUntil;
             await this.saveJob(job);
             await this.noteAccepted(group.ch.id, group.messages);
             for (const m of group.messages) this.markSeen(group.ch.id, m.id);
             continue;
           }
         }
+        const hold = captionHoldUntil(group.messages);
         const job = await this.enqueue({
           channelId: group.ch.id, title: group.ch.title, username: group.ch.username || null,
           messages: group.messages, albumKey: key,
           albumFirstAt: Date.now(),
-          readyAt: Date.now() + ALBUM_WAIT_MS,
+          captionHoldUntil: hold || undefined,
+          readyAt: Math.max(Date.now() + ALBUM_WAIT_MS, hold),
         });
         await this.put(key, job.id);
         await this.noteAccepted(group.ch.id, group.messages);
         for (const m of group.messages) this.markSeen(group.ch.id, m.id);
       } else {
+        const hold = captionHoldUntil(group.messages);
         await this.enqueue({
           channelId: group.ch.id, title: group.ch.title, username: group.ch.username || null, messages: group.messages,
+          captionHoldUntil: hold || undefined,
+          readyAt: hold || Date.now(),
         });
         await this.noteAccepted(group.ch.id, group.messages);
         // No per-post seen row: watermark + queued/delivered dedupe.
@@ -4235,6 +4270,50 @@ export class MtProtoState {
     job.summaryText = fullText;
   }
 
+  // Re-fetch job messages so a caption/entity/reply added by edit
+  // after discovery is picked up. Best-effort: keep old messages on
+  // any failure. Manual links already fetch latest, so skip them.
+  async refreshJobMessages(job) {
+    if (job.manualLink || job.directLink || !(job.messages || []).length) return false;
+    const channels = await this.channels();
+    const ch = channels.find((c) => String(c.id) === String(job.channelId))
+      || job.manualChannel || {};
+    const ids = job.messages.map((m) => m.id);
+    const fresh = ch.accessHash !== undefined && ch.kind !== "chat"
+      ? await this.rpc(encodeGetChannelMessages(
+          job.channelId, ch.accessHash, ids),
+        { decode: parseChannelMessages })
+      : await this.rpc(encodeGetMessages(ids),
+        { decode: parseChannelMessages });
+    const byId = new Map((fresh || []).filter((m) => m && m.id)
+      .map((m) => [m.id, m]));
+    if (!byId.size) return false;
+    job.messages = job.messages.map((m) => byId.get(m.id) || m);
+    return true;
+  }
+  async refreshCaptionBeforeSend(job) {
+    if (job.caption || job.headSent || (job.sentIds || []).length
+        || job.captionLateRefreshed || !(job.files || []).length) return;
+    job.captionLateRefreshed = true;
+    try {
+      if (!(await this.refreshJobMessages(job))) return;
+    } catch { return; }
+    const caption = captionFromMessages(job.messages);
+    if (!caption) return;
+    job.caption = caption;
+    if (job.hasSticker && job.mode !== "zip") {
+      job.captionFollowUp = caption;
+      job.captionFollowUpSent = false;
+    }
+    if (caption.length > 900 && this.captionFor(job).length >= 1024) {
+      job.captionShort = caption.split("\n")
+        .filter((l) => l.startsWith("🔗 ")).join("\n");
+      job.captionOverflow = caption;
+      job.captionTextIdx = 0;
+    }
+    await this.saveJob(job, true);
+  }
+
   // ---------- job preparation ----------
   async prepareJob(job) {
     if (job.directLink) {
@@ -4289,14 +4368,14 @@ export class MtProtoState {
     const capMB = job.manualCapMB || ch.capMB || DEFAULT_CAP_MB;
     job.template = await this.templateSettings();
     if (!job.username && ch.username) job.username = ch.username;
+    if (!job.captionRefreshed && isCaptionlessMedia(job.messages)) {
+      job.captionRefreshed = true;
+      await this.refreshJobMessages(job).catch(() => false);
+    }
     const files = [];
     const specials = [];
-    let caption = "";
+    const caption = captionFromMessages(job.messages);
     for (const msg of job.messages) {
-      const text = expandedText(msg);
-      if (text && !caption) caption = text;
-      else if (text && text !== caption
-          && !caption.split("\n").includes(text)) caption += `\n${text}`;
       if (msg.media && msg.media.special) {
         // Poll/location/venue/contact/dice: re-sent natively, no file.
         specials.push(msg.media.special);
@@ -6369,6 +6448,7 @@ export class MtProtoState {
   // alarm tick; progress is saved after every confirmed part, so an
   // interrupted burst resumes at the next unsent part.
   async uploadStep(job) {
+    await this.refreshCaptionBeforeSend(job);
     const deadline = Date.now() + UPLOAD_BURST_MS;
     for (;;) {
       await this.normalizePartCursor(job);
