@@ -4149,6 +4149,13 @@ export class MtProtoState {
       : specials.length ? "direct"
       : (job.forceEncrypted || this.zipEnabled(ch) || isApk) ? "zip" : "direct";
     if (job.forceEncrypted) job.docFallback = 8;
+    if (job.resumePartIdx && job.mode === "zip") {
+      // Recovery of a multipart post whose first parts already
+      // reached Bale: skip the ask-first flow, resume at that part,
+      // and do not fan out an incomplete part set to recipients.
+      job.pendingClicked = true;
+      job.shareToOthers = false;
+    }
     if (job.hasSticker && job.mode !== "zip") {
       job.captionFollowUp = caption;
       job.captionFollowUpSent = false;
@@ -4220,6 +4227,14 @@ export class MtProtoState {
     job.fileIdx = 0;
     job.partIdx = 0;
     job.textIdx = 0;
+    if (job.resumePartIdx && job.mode === "zip"
+        && job.stage === "stream") {
+      job.partIdx = job.resumePartIdx;
+      job.partSentCursor = `0:${job.resumePartIdx}`;
+      job.crcRebuildIdx = 0;
+      job.crcRebuildUntil = job.resumePartIdx;
+      delete job.resumePartIdx;
+    }
     await this.saveJob(job);
   }
 
@@ -4454,7 +4469,7 @@ export class MtProtoState {
       await sess.writer.close();
       await sess.pump;
       sizes[i] = sess.outOff;
-      this.deflateSessions.delete(job.id);
+      if (this.deflateSessions) this.deflateSessions.delete(job.id);
       console.log("deflated file", job.id, i, file.size, "->", sess.outOff);
       if (Date.now() >= deadline && i < job.files.length - 1) {
         job.deflateSizes = sizes;
@@ -5008,7 +5023,7 @@ export class MtProtoState {
         job.files[i].downloaded = Math.max(job.files[i].downloaded || 0, st.upTo);
       }
     }
-    this.streamCrcCommit.delete(job.id);
+    if (this.streamCrcCommit) this.streamCrcCommit.delete(job.id);
   }
   // Bale packaging fallback beyond neutral name needs stored bytes
   // (deflate/password): drop streaming, re-download into temp rows.
@@ -5073,6 +5088,33 @@ export class MtProtoState {
   }
 
   partKey(fileIdx, partIdx) { return `${fileIdx || 0}:${partIdx || 0}`; }
+  // partSentCursor is the next UNDELIVERED contiguous part, updated
+  // the moment Bale confirms a part. If a crash/error struck after
+  // delivery but before partIdx advanced, the persisted cursor is
+  // ahead of partIdx: resume from the cursor, never resend a
+  // delivered part. (Live bug: pair delivery + crash in CRC commit
+  // resent parts 1-2 on every retry.)
+  async normalizePartCursor(job) {
+    const m = /^(\d+):(\d+)$/.exec(job.partSentCursor || "");
+    if (!m) return;
+    const curFile = Number(m[1]), curPart = Number(m[2]);
+    const fileIdx = job.fileIdx || 0, partIdx = job.partIdx || 0;
+    if (curFile < fileIdx
+        || (curFile === fileIdx && curPart <= partIdx)) return;
+    job.fileIdx = curFile;
+    job.partIdx = curPart;
+    job.attempts = 0;
+    // Duplicate deliveries from the crash loop appended extra
+    // message ids; the first curPart ids are the real parts in
+    // order (zip mode: one message per part, nothing before them).
+    if (job.mode === "zip" && curFile === 0
+        && (job.sentIds || []).length > curPart) {
+      job.sentIds = job.sentIds.slice(0, curPart);
+    }
+    console.log("resume from delivered-part cursor", job.id,
+      job.partSentCursor);
+    await this.saveJob(job, true);
+  }
   // Advance past parts already delivered out of order by a parallel
   // pair (partDone), so a retry never resends them. Returns true
   // when the job finished, false to keep uploading, null if the
@@ -5248,6 +5290,8 @@ export class MtProtoState {
   // same part boundaries are paired, so a permission_denied can
   // advance the ladder once without invalidating a delivered part.
   async uploadPairStep(job) {
+    if (job.crcRebuildUntil
+        && (job.crcRebuildIdx || 0) < job.crcRebuildUntil) return null;
     const fb = job.docFallback || 0;
     if (fb > 2 || job.baleCache) return null;
     if (job.stage !== "stream" && job.stage !== "upload") return null;
@@ -5351,10 +5395,10 @@ export class MtProtoState {
       await this.saveJob(job);
       return false;
     }
-    // Partial success / fallback state must survive a restart
-    // without resending a delivered part; clean pairs keep the
-    // every-4-parts progress throttle.
-    await this.saveJob(job, !bothOk || permission);
+    if (anySuccess) job.attempts = 0;
+    // Delivered-part progress is persisted IMMEDIATELY (force):
+    // a crash after Bale confirmed a part must never resend it.
+    await this.saveJob(job, anySuccess || permission);
     if (firstError) throw firstError;
     return false;
   }
@@ -5480,6 +5524,19 @@ export class MtProtoState {
         const ready = await this.prepareEncrypted(job);
         if (!ready) return false; // chunked encrypt slice done
       }
+      if (job.stage === "stream" && job.crcRebuildUntil
+          && (job.crcRebuildIdx || 0) < job.crcRebuildUntil) {
+        const mat = await this.materializeStreamZipPart(
+          job, job.crcRebuildIdx || 0);
+        this.commitStreamCrc(job, mat.crcCommit);
+        job.crcRebuildIdx = (job.crcRebuildIdx || 0) + 1;
+        if (job.crcRebuildIdx >= job.crcRebuildUntil) {
+          delete job.crcRebuildIdx;
+          delete job.crcRebuildUntil;
+        }
+        await this.saveJob(job, true);
+        return false;
+      }
       let parts, partCount, crcCommit = null;
       if (job.stage === "stream") {
         // Pipeline: use the part prefetched during the previous
@@ -5601,8 +5658,9 @@ export class MtProtoState {
         `sendDocument(zip${fb ? `-fb${fb}` : ""})`, result);
       this.commitStreamCrc(job);
       job.partIdx++;
+      job.attempts = 0;
       if (job.partIdx >= partCount) return this.completeJob(job);
-      await this.saveJob(job);
+      await this.saveJob(job, partCount > 1);
       return false;
     }
     // direct / sticker mode
@@ -5846,9 +5904,10 @@ export class MtProtoState {
       await this.baleCacheStore(file, used.method, used.field, result);
     }
     job.partIdx++;
+    if (partCount > 1) job.attempts = 0;
     if (job.partIdx >= partCount) { job.partIdx = 0; job.fileIdx = (job.fileIdx || 0) + 1; }
     if ((job.fileIdx || 0) >= files.length) return this.finishUpload(job);
-    await this.saveJob(job);
+    await this.saveJob(job, partCount > 1);
     return false;
   }
   // Files done: if the post also carried a special (poll etc.), send
@@ -5871,6 +5930,7 @@ export class MtProtoState {
   async uploadStep(job) {
     const deadline = Date.now() + UPLOAD_BURST_MS;
     for (;;) {
+      await this.normalizePartCursor(job);
       const normalized = await this.normalizePartDone(job);
       if (normalized !== null) {
         if (normalized || Date.now() >= deadline) return;
@@ -6084,7 +6144,7 @@ export class MtProtoState {
   // Bounded recovery of specific messages of one locked channel
   // (e.g. posts that crashed the parser before a fix). Dedupe by
   // delivery record + queue; each message its own job, oldest first.
-  async recoverMessages(channelId, msgIds) {
+  async recoverMessages(channelId, msgIds, opts = {}) {
     const channels = await this.channels();
     const ch = channels.find((c) => String(c.id) === String(channelId));
     if (!ch) return { ok: false, error: "channel not found" };
@@ -6106,7 +6166,15 @@ export class MtProtoState {
       if (await this.isDelivered(ch.id, id)) {
         skipped.push({ id, reason: "delivered" }); continue;
       }
-      await this.enqueue({ channelId: ch.id, title: ch.title, username: ch.username || null, messages: [m] });
+      await this.enqueue({ channelId: ch.id, title: ch.title, username: ch.username || null, messages: [m],
+        ...(opts.resumePartIdx
+          ? { resumePartIdx: Number(opts.resumePartIdx) } : {}) });
+      // Clear the parked record for this message, if any.
+      const parked = await this.listKv({ prefix: "parked:" });
+      for (const [key, rec] of parked.entries()) {
+        if (rec && String(rec.channelId) === String(ch.id)
+            && (rec.msgIds || []).includes(id)) await this.del(key);
+      }
       this.markSeen(ch.id, id);
       enqueued.push(id);
       console.log("recover enqueued", ch.id, id,
@@ -8249,7 +8317,8 @@ export class MtProtoState {
     }
     if (url.pathname === "/recovermsg" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
-      return Response.json(await this.recoverMessages(body.channelId, body.msgIds));
+      return Response.json(await this.recoverMessages(
+        body.channelId, body.msgIds, { resumePartIdx: body.resumePartIdx }));
     }
     if (url.pathname === "/baleinfo" && request.method === "POST") {
       return Response.json({ ok: true, ...(await this.baleInfo()) });
