@@ -4568,7 +4568,8 @@ export class MtProtoState {
         await this.downloadDirectStep(job, file, deadline);
         if (file.done) job.fileIdx++;
         if (job.fileIdx >= job.files.length) {
-          job.stage = "upload"; job.fileIdx = 0; job.partIdx = 0;
+          job.stage = "upload"; job.fileIdx = 0;
+          job.partIdx = job.resumePartIdx || 0; delete job.resumePartIdx;
           await this.saveJob(job);
           return;
         }
@@ -4683,7 +4684,7 @@ export class MtProtoState {
       if (job.fileIdx >= job.files.length) {
         job.stage = "upload";
         job.fileIdx = 0; // upload indexes files from the start again
-        job.partIdx = 0;
+        job.partIdx = job.resumePartIdx || 0; delete job.resumePartIdx;
         this.closeDownloadPool();
         await this.saveJob(job, true);
         return;
@@ -5102,16 +5103,49 @@ export class MtProtoState {
   }
   // Bale packaging fallback beyond neutral name needs stored bytes
   // (deflate/password): drop streaming, re-download into temp rows.
-  switchToStoredDownload(job) {
+  switchToStoredDownload(job, opts = {}) {
     job.stage = "download";
-    job.fileIdx = 0; job.partIdx = 0;
-    delete job.partDone; delete job.partSentIds; delete job.partSentCursor;
+    job.fileIdx = 0;
+    if (opts.preservePartIdx) {
+      // Same part boundaries (inner-rename fb2): already-delivered
+      // parts stay valid; resume upload at the first undelivered
+      // part instead of resending part 1..N (live duplicate bug).
+      job.resumePartIdx = job.partIdx || 0;
+    } else {
+      job.partIdx = 0;
+      delete job.resumePartIdx;
+      delete job.partDone; delete job.partSentIds;
+      delete job.partSentCursor;
+    }
     delete job.partSize;
     for (const f of job.files || []) {
       f.downloaded = 0; f.done = false; f.crc = 0; delete f.crcUpTo;
     }
     if (this.streamCrcCommit) this.streamCrcCommit.delete(job.id);
     this.closeDownloadPool();
+  }
+  // Packaging restart (boundaries/bytes change): the previously
+  // delivered part set is superseded. Delete those Bale messages
+  // (best effort, parallel) and clear delivery records so the user
+  // never sees duplicate part 2 from each fallback level, and the
+  // new set is the only one in chat. Capped via job.fbRestarts.
+  async restartPackaging(job, reason) {
+    const ids = [...new Set([...(job.sentIds || []),
+      ...Object.values(job.partSentIds || {}).flatMap((v) => v.ids || [])])];
+    job.fbRestarts = (job.fbRestarts || 0) + 1;
+    job.sentIds = [];
+    job.partIdx = 0;
+    delete job.partDone; delete job.partSentIds; delete job.partSentCursor;
+    delete job.resumePartIdx;
+    if (this.partPrefetch) this.partPrefetch.delete(job.id);
+    console.error("packaging restart", job.id, reason,
+      "restarts", job.fbRestarts, "deleting superseded", ids.length);
+    if (ids.length) {
+      await mapParallel(ids, DELETE_PARALLEL, async (id) => {
+        await this.bale("deleteMessage",
+          { chat_id: this.adminId(), message_id: id });
+      }).catch(() => {});
+    }
   }
   zipPartBytes(job, partIdx) {
     const { segments, total, partCount: segPartCount } = this.zipSegments(job,
@@ -5480,7 +5514,17 @@ export class MtProtoState {
       job.partIdx = idx;
     }
     if (permission) {
-      job.docFallback = fb + 1;
+      const delivered = (job.partIdx || 0) > 0
+        || (job.sentIds || []).length > 0;
+      if (kind === "zip" && delivered && fb >= 1) {
+        // Later part denied: password spanned ZIP once, superseded
+        // set deleted — never ladder-resend delivered parts.
+        job.docFallback = 8;
+        delete job.partSize;
+        await this.restartPackaging(job, "pair-later-part-denied");
+      } else {
+        job.docFallback = fb + 1;
+      }
       if (this.partPrefetch) this.partPrefetch.delete(job.id);
       console.error("bale parallel permission_denied, fallback level",
         job.docFallback, "part", job.partIdx);
@@ -5612,17 +5656,31 @@ export class MtProtoState {
       const fb = job.docFallback || 0;
       if (job.stage === "stream" && fb >= 2) {
         // Inner-rename/deflate/password packaging needs stored bytes.
-        this.switchToStoredDownload(job);
+        // fb2/fb3 keep the same part boundaries: delivered parts
+        // stay valid, resume at the first undelivered part.
+        this.switchToStoredDownload(job, { preservePartIdx: fb <= 3 });
         await this.saveJob(job, true);
         return false;
       }
-      if (fb >= 5 && fb < 8 && !job.deflated) {
-        const ready = await this.prepareDeflated(job);
-        if (!ready) return false; // chunked deflate slice done
-      }
-      if (fb >= 8 && !job.encrypted) {
-        const ready = await this.prepareEncrypted(job);
-        if (!ready) return false; // chunked encrypt slice done
+      try {
+        if (fb >= 5 && fb < 8 && !job.deflated) {
+          const ready = await this.prepareDeflated(job);
+          if (!ready) return false; // chunked deflate slice done
+        }
+        if (fb >= 8 && !job.encrypted) {
+          const ready = await this.prepareEncrypted(job);
+          if (!ready) return false; // chunked encrypt slice done
+        }
+      } catch (err) {
+        if (!/temp chunk missing/.test(String(err && err.message))) throw err;
+        // Stored bytes gone (e.g. recovered job): re-download, keep
+        // the fallback level, never park on missing temp chunks.
+        console.error("temp chunks missing, re-download", job.id, "fb", fb);
+        delete job.deflated; delete job.deflateSizes;
+        delete job.encrypted; delete job.encryptState;
+        this.switchToStoredDownload(job, { preservePartIdx: fb <= 3 });
+        await this.saveJob(job, true);
+        return false;
       }
       if (job.stage === "stream" && job.crcRebuildUntil
           && (job.crcRebuildIdx || 0) < job.crcRebuildUntil) {
@@ -5705,42 +5763,50 @@ export class MtProtoState {
         result = await this.bale("sendDocument", null, form);
       } catch (err) {
         if (isBalePermissionDenied(err) && fb < 8) {
-          job.docFallback = fb + 1;
-          if (job.docFallback === 4) {
-            // Re-splitting changes boundaries: restart parts; the
-            // caption on the new part 1 explains the re-send.
-            job.partIdx = 0;
-            job.partSize = 5 * 1024 * 1024;
-          } else if (job.docFallback === 5) {
-            job.partIdx = 0;
-            delete job.partSize;
-          } else if (job.docFallback === 7 && job.spannedZip) {
-            // Spanned jobs never degrade to raw direct parts (the
-            // small final .zip must stay the joiner): skip straight
-            // to the password spanned ZIP.
+          const delivered = (job.partIdx || 0) > 0
+            || (job.sentIds || []).length > 0;
+          // A later part rejected after parts already delivered:
+          // walking the ladder resends part 1..N at every level
+          // (live duplicate part-2 bug). Jump straight to the
+          // password spanned ZIP once; the superseded set is
+          // deleted from chat. fb0->fb1 only changes mime, same
+          // bytes, so that one retry keeps delivered parts valid.
+          if (delivered && fb >= 1) {
             job.docFallback = 8;
-            job.partIdx = 0;
             delete job.partSize;
-          } else if (job.docFallback === 7) {
-            // Direct renamed parts (.bin, then .txt via direct ladder).
-            job.mode = "direct";
-            job.docFallback = 2;
-            job.fileIdx = 0;
-            job.partIdx = 0;
-            delete job.partSize;
-          } else if (job.docFallback >= 8) {
-            job.partIdx = 0;
-            delete job.partSize;
-          }
-          if (job.partIdx === 0) {
-            delete job.partDone; delete job.partSentIds;
-            delete job.partSentCursor;
+            await this.restartPackaging(job, "later-part-denied");
+          } else {
+            job.docFallback = fb + 1;
+            if ((job.fbRestarts || 0) >= 1 && job.docFallback < 8) {
+              job.docFallback = 8; // cap restarts: one, then password
+            }
+            if (job.docFallback === 4) {
+              job.partSize = 5 * 1024 * 1024;
+              await this.restartPackaging(job, "fb4-resplit");
+            } else if (job.docFallback === 5
+                || job.docFallback >= 8) {
+              delete job.partSize;
+              await this.restartPackaging(job, `fb${job.docFallback}`);
+            } else if (job.docFallback === 7) {
+              // Spanned jobs never degrade to raw direct parts;
+              // non-spanned go direct renamed. Both restart once.
+              delete job.partSize;
+              if (job.spannedZip) {
+                job.docFallback = 8;
+              } else {
+                job.mode = "direct";
+                job.docFallback = 2;
+                job.fileIdx = 0;
+              }
+              await this.restartPackaging(job, "fb7");
+            }
+            // fb1/fb2/fb3: same boundaries, retry only this part.
           }
           if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale zip permission_denied, fallback level",
             job.docFallback, "part", job.partIdx);
-          await this.saveJob(job);
-          return false; // upload burst retries same part, new packaging
+          await this.saveJob(job, true);
+          return false; // upload burst retries, new packaging
         }
         throw err;
       }
@@ -5963,10 +6029,8 @@ export class MtProtoState {
             job.docFallback = 8;
             if (job.stage === "stream") this.switchToStoredDownload(job);
             job.fileIdx = 0;
-            job.partIdx = 0;
             delete job.partSize;
-            delete job.partDone; delete job.partSentIds;
-            delete job.partSentCursor;
+            await this.restartPackaging(job, "direct-to-password-zip");
           }
           if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale direct permission_denied, fallback level",
