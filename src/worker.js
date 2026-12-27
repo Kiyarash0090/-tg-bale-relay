@@ -230,7 +230,7 @@ export class MtProtoState {
   async persistQuotaCounter(force = false) {
     const q = await this.loadQuotaCounter();
     if (!force && q.count - q.persisted < 500
-        && Date.now() - q.persistAt < 300_000) return q;
+        && Date.now() - q.persistAt < 1_800_000) return q;
     q.persistAt = Date.now();
     q.persisted = q.count;
     await this.ctx.storage.put("quota-writes", {
@@ -279,7 +279,7 @@ export class MtProtoState {
   sqlExec(query, ...args) {
     const cur = this.sql.exec(query, ...args);
     if (/^\s*(INSERT|UPDATE|DELETE|REPLACE)/i.test(query)) {
-      this.bumpWrites(Math.max(1, cur.rowsWritten || 1));
+      this.bumpWrites(cur.rowsWritten || 0);
     }
     return cur;
   }
@@ -2734,7 +2734,7 @@ export class MtProtoState {
               if (m.date < sinceTs) this.markSeen(ch.id, m.id);
             }
           }
-          if (diff.pts) { ch.pts = diff.pts; changed = true; }
+          if (diff.pts && diff.pts !== ch.pts) { ch.pts = diff.pts; changed = true; }
         } else {
           if (diff.messages && diff.messages.length) {
             await this.acceptMessages(diff.messages.map((m) => ({
@@ -2758,7 +2758,7 @@ export class MtProtoState {
                 peerId: m.peerId || String(ch.id),
               })));
             }
-            if (more.pts) { ch.pts = more.pts; changed = true; }
+            if (more.pts && more.pts !== ch.pts) { ch.pts = more.pts; changed = true; }
             diff = more;
             if (more.kind !== "difference") break;
           }
