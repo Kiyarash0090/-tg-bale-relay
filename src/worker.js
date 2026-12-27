@@ -303,18 +303,37 @@ export function normalizeFanoutRecipients(job) {
 // sendMediaGroup built from the file_ids in the owner's delivered
 // album messages. Returns null unless EVERY item has a file_id.
 export function albumMediaFromResult(result, files) {
-  if (!Array.isArray(result) || result.length !== (files || []).length) return null;
+  const items = Array.isArray(result) ? result
+    : (result && Array.isArray(result.messages) ? result.messages : null);
+  if (!items || items.length !== (files || []).length) return null;
   const media = [];
   for (let i = 0; i < files.length; i++) {
     const type = files[i].kind === "photo" ? "photo" : "video";
-    const m = type === "photo"
-      ? (Array.isArray(result[i].photo)
-        ? result[i].photo[result[i].photo.length - 1] : null)
-      : result[i].video;
-    if (!m || !m.file_id) return null;
-    media.push({ type, fileId: m.file_id });
+    const it = items[i] || {};
+    // Bale's sendMediaGroup result shape differs from Telegram's:
+    // photo may be a single object (not size array), the media may
+    // sit under animation/document, and the id may be fileId.
+    // Accept every variant; live post c/3909010233/170 extracted
+    // null with the strict Telegram shape and recipients got
+    // separate copyMessage singles.
+    const candidates = type === "photo"
+      ? [Array.isArray(it.photo) ? it.photo[it.photo.length - 1] : it.photo,
+        it.video, it.animation, it.document]
+      : [it.video, it.animation, it.document,
+        Array.isArray(it.photo) ? it.photo[it.photo.length - 1] : it.photo];
+    let fileId = null;
+    for (const m of candidates) {
+      if (m && (m.file_id || m.fileId)) { fileId = m.file_id || m.fileId; break; }
+    }
+    if (!fileId) return null;
+    media.push({ type, fileId });
   }
   return media.length > 1 ? media : null;
+}
+export function albumResultShape(result) {
+  const items = Array.isArray(result) ? result
+    : (result && Array.isArray(result.messages) ? result.messages : []);
+  return items.map((it) => Object.keys(it || {}).sort().join("+")).join(" | ");
 }
 export function fanoutAlbumChunks(album) {
   const chunks = [];
@@ -1532,6 +1551,82 @@ export class MtProtoState {
   // recipient; a permanent error retries 3 rounds, then warns the
   // owner naming the recipient and skips it. Owner-deleted source
   // messages skip silently.
+  // Album to one recipient as a real media group. First try the
+  // owner's Bale file_ids (no bytes); if Bale's owner result had
+  // none, or Bale rejects file_id media, re-download the items
+  // from Telegram and sendMediaGroup multipart attach:// — the
+  // same shape that works for the owner. Singles are only the
+  // caller's last-resort fallback. Returns items delivered;
+  // r.next advances per confirmed chunk, never re-sends.
+  async sendFanoutAlbum(job, r, album) {
+    let sentCount = 0;
+    const note = (result, chunkLen, mode) => {
+      const items = Array.isArray(result) ? result
+        : (result && Array.isArray(result.messages) ? result.messages : [result]);
+      const ids = items.map((m) => m && m.message_id)
+        .filter((v) => v !== undefined && v !== null);
+      if (!ids.length) {
+        const err = new Error("bale sendMediaGroup(fanout): ok but no message_id");
+        err.baleMethod = "sendMediaGroup"; err.baleStatus = 502;
+        throw err;
+      }
+      console.log("bale delivered sendMediaGroup(fanout)", mode,
+        "message_ids", ids.join(","));
+      r.resultIds = [...(r.resultIds || []), ...ids];
+      sentCount += ids.length;
+      r.next += ids.length;
+      return ids.length >= chunkLen;
+    };
+    if (album.media && album.media.length) {
+      try {
+        for (const chunk of fanoutAlbumChunks(album)) {
+          const result = await this.bale("sendMediaGroup", {
+            chat_id: r.id, media: JSON.stringify(chunk),
+          });
+          if (!note(result, chunk.length, "file_id")) return sentCount;
+        }
+        return sentCount;
+      } catch (err) {
+        if (sentCount > 0 || classifyBaleError(err) === "transient") throw err;
+        console.log("fanout album file_id rejected, re-upload fallback",
+          String((err && err.message) || err).slice(0, 160));
+      }
+    } else {
+      console.log("fanout album no file_ids, re-upload from telegram",
+        album.count, "items");
+    }
+    const tgFiles = album.tgFiles || [];
+    if (tgFiles.length !== album.count) {
+      throw new Error("fanout album: no file_ids and no tg specs");
+    }
+    const pseudo = {
+      channelId: String(job.channelId).replace(/^fanout:/, ""),
+      files: tgFiles,
+    };
+    for (let base = 0; base < tgFiles.length; base += 10) {
+      const slice = tgFiles.slice(base, base + 10);
+      const form = new FormData();
+      form.append("chat_id", r.id);
+      const media = [];
+      for (let i = 0; i < slice.length; i++) {
+        const f = slice[i];
+        const data = await this.downloadRange(pseudo, base + i, 0, f.size);
+        form.append(`file${i}`,
+          new Blob([data], { type: f.mime || "application/octet-stream" }),
+          f.fileName || `file${i}`);
+        media.push({
+          type: f.kind === "photo" ? "photo" : "video",
+          media: `attach://file${i}`,
+          ...(base === 0 && i === 0 && album.caption
+            ? { caption: album.caption } : {}),
+        });
+      }
+      form.append("media", JSON.stringify(media));
+      const result = await this.bale("sendMediaGroup", null, form);
+      if (!note(result, slice.length, "reupload")) break;
+    }
+    return sentCount;
+  }
   async fanoutCopyRecipient(job, r, deadline) {
     const sourceIds = job.sourceIds || [];
     const album = job.albumFanout;
@@ -1546,25 +1641,7 @@ export class MtProtoState {
           r.albumDone = true;
         } else {
           try {
-            let sentCount = 0;
-            for (const chunk of fanoutAlbumChunks(album)) {
-              const result = await this.bale("sendMediaGroup", {
-                chat_id: r.id, media: JSON.stringify(chunk),
-              });
-              const ids = (Array.isArray(result) ? result : [result])
-                .map((m) => m && m.message_id)
-                .filter((v) => v !== undefined && v !== null);
-              if (!ids.length) {
-                const err = new Error("bale sendMediaGroup(fanout): ok but no message_id");
-                err.baleMethod = "sendMediaGroup"; err.baleStatus = 502;
-                throw err;
-              }
-              console.log("bale delivered sendMediaGroup(fanout) message_ids", ids.join(","));
-              r.resultIds = [...(r.resultIds || []), ...ids];
-              sentCount += ids.length;
-              r.next += ids.length;
-              if (ids.length < chunk.length) break; // partial: rest singles
-            }
+            const sentCount = await this.sendFanoutAlbum(job, r, album);
             r.albumDone = true;
             if (sentCount < album.count) r.albumPartial = true;
             r.attempts = 0; r.transientAttempts = 0; r.readyAt = 0;
@@ -4616,6 +4693,11 @@ export class MtProtoState {
               type: h.field === "photo" ? "photo" : "video",
               fileId: h.fileId,
             })),
+            tgFiles: (job.files || []).map((f) => ({
+              msgId: f.msgId, kind: f.kind, isVideo: !!f.isVideo,
+              mime: f.mime, fileName: f.fileName, size: f.size,
+              location: f.location, dcId: f.dcId,
+            })),
           };
           job.needsDeleteFollowup = true;
         } else {
@@ -4794,12 +4876,20 @@ export class MtProtoState {
       }
       await this.recordDelivery(job, "sendMediaGroup", result);
       const albumMedia = albumMediaFromResult(result, files);
-      if (albumMedia) {
-        job.albumFanout = {
-          start: albumStart, count: files.length,
-          caption: albumCaption, media: albumMedia,
-        };
-      }
+      console.log("album owner result shape", albumResultShape(result),
+        "fileIds", albumMedia ? albumMedia.length : 0);
+      // Always record the album segment: even when Bale's result
+      // carries no usable file_ids, recipients re-download from
+      // Telegram and get a real sendMediaGroup, never singles.
+      job.albumFanout = {
+        start: albumStart, count: files.length,
+        caption: albumCaption, media: albumMedia,
+        tgFiles: files.map((f) => ({
+          msgId: f.msgId, kind: f.kind, isVideo: !!f.isVideo,
+          mime: f.mime, fileName: f.fileName, size: f.size,
+          location: f.location, dcId: f.dcId,
+        })),
+      };
       if (Array.isArray(result)) {
         for (let i = 0; i < Math.min(result.length, files.length); i++) {
           await this.baleCacheStore(files[i],
