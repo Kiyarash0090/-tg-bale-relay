@@ -53,6 +53,7 @@ const TG_ADMIN_IDS_DEFAULT = [];
 const ROUTE_COMMANDS = ["/link", "/on", "/off", "/unlink"];
 const CHUNK = 1024 * 1024; // MTProto download chunk (getFile max, % 1024 == 0)
 const DOWNLOAD_BURST_MS = 9_000; // parallel batches per alarm tick (<10s monitor cadence)
+const ALBUM_WAIT_MS = 5_000; // album grouping wait after last item
 const DOWNLOAD_PARALLEL = 1; // sequential reused connection: 4.38MB/s measured;
 // 8 parallel getFile RPCs immediately trigger FLOOD_WAIT_1
 const UPLOAD_BURST_MS = 9_000; // Bale parts back-to-back per alarm tick
@@ -378,11 +379,20 @@ export function quotaAllowsJob(job, level) {
 }
 // Fan-out is the lowest queue priority: owner posts, relay and
 // monitoring always run before recipient copies.
+export function isSmallDocAlbumJob(job) {
+  if (!job) return false;
+  const grouped = job.isDocAlbum
+    || (job.messages || []).filter((m) => m.groupedId).length > 1;
+  return !!grouped && jobEstimatedBytes(job) <= BALE_UPLOAD_SAFE_BYTES;
+}
 export function jobRank(job) {
   if (job.kind === "fanout") return 4;
   if (job.stage === "prepare") return 0;
   if (job.mode === "text"
       || (job.kind === "group-relay" && !(job.files || []).length)) return 1;
+  // Small document album: immediate priority, never behind a large
+  // transfer or ordinary small posts.
+  if (isSmallDocAlbumJob(job)) return 1;
   // Small posts (incl. a small document-album zip) jump ahead of a
   // large file transfer instead of waiting behind it.
   return jobEstimatedBytes(job) > PART ? 3 : 2;
@@ -500,6 +510,37 @@ export function isAlbumFiles(files) {
     && files.every((f) => !f.sticker && !f.voice && !f.round
       && (f.kind === "photo" || f.kind === "video" || f.isVideo)
       && (f.size || 0) <= BALE_UPLOAD_SAFE_BYTES);
+}
+// Extensions that always go to Bale as password ZIP (spanned
+// .z01+small .zip when multipart), whatever the channel zip toggle
+// says. Configured in the Bale bot; default preserves the historic
+// behaviour (APK always zipped). An explicitly saved empty list
+// means "nothing forced" and is respected.
+export const DEFAULT_COMPRESS_EXTS = ["apk"];
+export const MAX_COMPRESS_EXTS = 50;
+export function normalizeCompressExt(input) {
+  const ext = String(input || "").trim().toLowerCase().replace(/^\.+/, "");
+  return /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(ext) && ext.length <= 20
+    ? ext : null;
+}
+export function compressExts(settings) {
+  const raw = settings && settings.compressExts;
+  if (!Array.isArray(raw)) return [...DEFAULT_COMPRESS_EXTS];
+  return [...new Set(raw.map(normalizeCompressExt).filter(Boolean))]
+    .slice(0, MAX_COMPRESS_EXTS);
+}
+// Native photo/sticker/voice/video-note media is never forced into
+// ZIP by extension; a document (incl. a video/audio document) whose
+// filename ends with a configured extension is.
+export function fileForcesZip(file, exts) {
+  if (!file || file.sticker || file.voice || file.round) return false;
+  if (file.kind === "photo" || file.kind === "sticker") return false;
+  const name = String(file.fileName || file.filename || "").toLowerCase();
+  if (!name) return false;
+  return (exts || []).some((ext) => name.endsWith(`.${ext}`));
+}
+export function filesForceZip(files, exts) {
+  return (files || []).some((f) => fileForcesZip(f, exts));
 }
 
 // ---------- CRC32 (for stored ZIP) ----------
@@ -3200,12 +3241,12 @@ export class MtProtoState {
   // Kept on the DO instance across alarm ticks; dead connections are
   // replaced individually. Opening is parallel, so pool warm-up costs
   // one connection setup (~0.5s), not eight.
-  async downloadPool(dcId) {
+  async downloadPool(dcId, size = DOWNLOAD_PARALLEL) {
     const target = dcId || parseSession(this.env.MT_SESSION).dcId;
     if (this.dlPool && this.dlPool.dcId !== target) this.closeDownloadPool();
     if (!this.dlPool) {
       const r = await this.resolveDcAuth(target);
-      const conns = await Promise.all(Array.from({ length: DOWNLOAD_PARALLEL }, () =>
+      const conns = await Promise.all(Array.from({ length: size }, () =>
         MtConnection.open(null, {
           auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
         })));
@@ -3213,6 +3254,13 @@ export class MtProtoState {
       return this.dlPool;
     }
     const pool = this.dlPool;
+    while (pool.conns.length < size) {
+      const r = await this.resolveDcAuth(target);
+      pool.persist = r.persist;
+      pool.conns.push(await MtConnection.open(null, {
+        auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
+      }));
+    }
     for (let i = 0; i < pool.conns.length; i++) {
       if (pool.conns[i].closed) {
         const r = await this.resolveDcAuth(target);
@@ -3441,12 +3489,11 @@ export class MtProtoState {
             const have = new Set(job.messages.map((m) => m.id));
             for (const m of group.messages) if (!have.has(m.id)) job.messages.push(m);
             job.messages.sort((a, b) => a.id - b.id);
-            // Wait briefly for remaining album parts, but never
-            // reset the full window on each merge (a 9-doc album
-            // arrived very late): cap total wait at ~20s.
+            // Album items arrive together in one difference; wait
+            // at most ~5s after the last merged item for stragglers
+            // (the old 15-20s window made doc albums arrive late).
             job.albumFirstAt = job.albumFirstAt || Date.now();
-            job.readyAt = Math.min(Date.now() + 15_000,
-              job.albumFirstAt + 20_000);
+            job.readyAt = Date.now() + ALBUM_WAIT_MS;
             await this.saveJob(job);
             await this.noteAccepted(group.ch.id, group.messages);
             for (const m of group.messages) this.markSeen(group.ch.id, m.id);
@@ -3457,7 +3504,7 @@ export class MtProtoState {
           channelId: group.ch.id, title: group.ch.title, username: group.ch.username || null,
           messages: group.messages, albumKey: key,
           albumFirstAt: Date.now(),
-          readyAt: Date.now() + 15_000,
+          readyAt: Date.now() + ALBUM_WAIT_MS,
         });
         await this.put(key, job.id);
         await this.noteAccepted(group.ch.id, group.messages);
@@ -4142,8 +4189,9 @@ export class MtProtoState {
       job.totalSize = size;
       job.shareToOthers = false;
       job.hasSticker = meta.kind === "sticker";
-      const isApk = /\.apk$/i.test(meta.filename || "");
-      job.mode = (size > BALE_UPLOAD_SAFE_BYTES || isApk) && !(job.hasSticker && size <= BALE_UPLOAD_SAFE_BYTES)
+      const extZip = fileForcesZip(job.files[0],
+        compressExts(await this.settings()));
+      job.mode = (size > BALE_UPLOAD_SAFE_BYTES || extZip) && !(job.hasSticker && size <= BALE_UPLOAD_SAFE_BYTES)
         ? "zip" : "direct";
       // Multipart files go as spanned ZIP: .z01.. data disks
       // plus one small final .zip disk that joins/extracts them.
@@ -4204,17 +4252,18 @@ export class MtProtoState {
     job.files = files;
     job.specials = specials;
     job.totalSize = files.reduce((a, f) => a + (f.size || 0), 0);
-    const isApk = files.some((f) => /\.apk$/i.test(f.fileName || ""));
-    // Stickers always go as stickers (like APK always zips), whatever
-    // the channel zip toggle says. sendSticker carries no caption, so
-    // channel attribution + any caption follow as a text message.
+    const settings = await this.settings();
+    const extZip = filesForceZip(files, compressExts(settings));
+    // Stickers always go as stickers, whatever the channel zip
+    // toggle says. sendSticker carries no caption, so channel
+    // attribution + any caption follow as a text message.
     job.hasSticker = files.some((f) => f.sticker);
     job.mode = !files.length && specials.length ? "special"
       : !files.length ? "text"
       : files.every((f) => f.sticker) ? "sticker"
-      : job.hasSticker && !isApk ? "direct"
+      : job.hasSticker && !extZip ? "direct"
       : specials.length ? "direct"
-      : (job.forceEncrypted || this.zipEnabled(ch) || isApk) ? "zip" : "direct";
+      : (job.forceEncrypted || this.zipEnabled(ch) || extZip) ? "zip" : "direct";
     if (job.forceEncrypted) job.docFallback = ZIP_PASSWORD_FB;
     if (job.resumePartIdx && job.mode === "zip") {
       // Recovery of a multipart post whose first parts already
@@ -4247,13 +4296,13 @@ export class MtProtoState {
     // sendMediaGroup groups under the 19MB cap when large), even
     // if the channel zip toggle is on; only an item over the cap
     // or forced encryption falls back to spanned ZIP.
-    job.isAlbum = isAlbumFiles(files) && !specials.length && !isApk
+    job.isAlbum = isAlbumFiles(files) && !specials.length && !extZip
       && !job.forceEncrypted;
     if (job.isAlbum) job.mode = "direct";
     // Document/mixed grouped album stays individual consecutive
     // files, even if the channel zip toggle is on.
     const groupedAlbum = (job.messages || []).some((m) => m.groupedId);
-    job.isDocAlbum = groupedAlbum && !specials.length && !isApk
+    job.isDocAlbum = groupedAlbum && !specials.length && !extZip
       && isDocumentAlbumFiles(files);
     if (job.isDocAlbum) job.mode = "direct";
     // Multipart files go as spanned ZIP (.z01.. data disks +
@@ -4297,7 +4346,6 @@ export class MtProtoState {
     // ارسال با دکمه: media posts (and always direct links) first get
     // a summary + download button; the file downloads only on click.
     // Pending records live 48h in DO (job stage "pending").
-    const settings = await this.settings();
     if (files.length && !job.pendingClicked
         && (job.directLink || settings.deferMedia || job.multipartAsk)) {
       job.stage = "pending";
@@ -4316,7 +4364,10 @@ export class MtProtoState {
       const hits = await this.baleCacheLookup(files);
       if (hits) job.baleCache = hits;
     }
+    // Small doc album downloads its files in parallel (download
+    // stage) instead of streaming them one-by-one at upload time.
     const streamable = files.length && !job.baleCache && !job.forceEncrypted
+      && !isSmallDocAlbumJob(job)
       && ["direct", "sticker"].includes(job.mode)
       && files.every((f) => f.location || f.cached);
     job.stage = !files.length || job.baleCache ? "upload"
@@ -4586,6 +4637,62 @@ export class MtProtoState {
   // the old sequential pipeline is fully compatible: offsets are
   // arbitrary and only ever advance contiguously). The burst stays
   // under the 10s monitor cadence; monitoring preempts the next tick.
+  // Small document album: download up to 4 small files concurrently
+  // (one MTProto connection each) instead of one RPC round-trip per
+  // file in sequence; uploads then go consecutively in album order.
+  async downloadSmallAlbumParallel(job) {
+    const files = job.files || [];
+    const pending = files.map((f, i) => ({ f, i }))
+      .filter(({ f }) => !f.done);
+    const byDc = new Map();
+    for (const item of pending) {
+      const dc = item.f.dcId || 0;
+      if (!byDc.has(dc)) byDc.set(dc, []);
+      byDc.get(dc).push(item);
+    }
+    for (const [dc, items] of byDc) {
+      const pool = await this.downloadPool(dc || null,
+        Math.min(4, items.length));
+      const results = await mapParallel(items, 4, async ({ f, i }, slot) => {
+        const conn = pool.conns[slot % pool.conns.length];
+        if (f.cached && !f.downloaded) {
+          const data = unb64(f.cached);
+          this.storeChunk(job, i, 0, data);
+          f.crc = crcUpdate(0, data);
+          f.downloaded = data.length; f.size = data.length;
+          f.done = true; delete f.cached;
+          return;
+        }
+        const pieces = [];
+        let offset = 0;
+        while (!f.size || offset < f.size) {
+          let limit = CHUNK;
+          while (limit > 1024 && offset % limit !== 0) limit /= 2;
+          const data = await conn.call(
+            encodeGetFile(f.location, offset, limit),
+            { decode: parseUploadFile, timeoutMs: 60_000 });
+          if (!data.length) throw new Error("empty file chunk");
+          const remaining = f.size ? f.size - offset : data.length;
+          pieces.push(data.length > remaining
+            ? data.subarray(0, remaining) : data);
+          offset += pieces[pieces.length - 1].length;
+          if (data.length < limit) break;
+        }
+        this.storeChunkPieces(job, i, 0, pieces);
+        f.crc = crcUpdatePieces(0, pieces);
+        f.downloaded = offset; f.size = offset; f.done = true;
+      });
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed) {
+        this.closeDownloadPool();
+        await this.saveJob(job, true);
+        throw failed.reason;
+      }
+    }
+    job.stage = "upload"; job.fileIdx = 0; job.partIdx = 0;
+    this.closeDownloadPool();
+    await this.saveJob(job, true);
+  }
   async downloadStep(job) {
     if (!job.baleCache && !job.directLink
         && (job.mode === "direct" || job.mode === "sticker")) {
@@ -4596,6 +4703,13 @@ export class MtProtoState {
         await this.saveJob(job, true);
         return;
       }
+    }
+    if (isSmallDocAlbumJob(job) && !job.directLink
+        && (job.files || []).length > 1
+        && job.files.every((f) => f.done || (!f.downloaded
+          && (f.cached || f.location) && (f.size || 0) <= 4 * 1048576))) {
+      await this.downloadSmallAlbumParallel(job);
+      return;
     }
     const deadline = Date.now() + DOWNLOAD_BURST_MS;
     let refreshes = 0;
@@ -7293,7 +7407,8 @@ export class MtProtoState {
            callback_data: "savedmon" }],
         [{ text: settings.monitoring ? "⏸ توقف مانیتورینگ" : "▶️ شروع مانیتورینگ", callback_data: "mon" },
          { text: "📊 وضعیت", callback_data: "st" }],
-        [{ text: settings.logsEnabled === false ? "🧾 لاگ‌ها: خاموش" : "🧾 لاگ‌ها: روشن",
+        [{ text: "🗜 پسوندهای فشرده‌سازی", callback_data: "zx" },
+         { text: settings.logsEnabled === false ? "🧾 لاگ‌ها: خاموش" : "🧾 لاگ‌ها: روشن",
            callback_data: "logs" }],
         [{ text: "🔄 به‌روزرسانی لیست کانال‌ها", callback_data: "refresh" }],
         [{ text: "❓ راهنما", callback_data: "help" }],
@@ -7398,6 +7513,28 @@ export class MtProtoState {
         [{ text: "♻️ برگشت به پیش‌فرض", callback_data: "tpl:reset" }],
         [{ text: "🏠 منوی اصلی", callback_data: "m" }],
       ]},
+    };
+  }
+  compressExtView(settings) {
+    const exts = compressExts(settings);
+    const rows = [];
+    for (let i = 0; i < exts.length; i += 3) {
+      rows.push(exts.slice(i, i + 3).map((ext, j) => ({
+        text: `🗑 .${ext}`, callback_data: `zx:d:${i + j}`,
+      })));
+    }
+    rows.push([{ text: "➕ افزودن پسوند", callback_data: "zx:add" }]);
+    rows.push([{ text: "♻️ برگشت به پیش‌فرض (.apk)", callback_data: "zx:reset" }]);
+    rows.push([{ text: "🏠 منوی اصلی", callback_data: "m" }]);
+    return {
+      text: `🗜 <b>پسوندهای فشرده‌سازی</b>\n\n` +
+        `فایل‌هایی با این پسوندها همیشه به‌صورت زیپ رمزدار به بله می‌آیند ` +
+        `(🔐 رمز زیپ: 1234)، حتی اگر زیپ کانال خاموش باشد؛ ` +
+        `فایل چندبخشی هم زیپ چنددیسکی .z01 و… + زیپ کوچک نهایی می‌شود.\n\n` +
+        (exts.length
+          ? `پسوندهای فعلی (${exts.length}):\n${exts.map((e) => `• <code>.${esc(e)}</code>`).join("\n")}\n\nبرای حذف، روی پسوند بزن.`
+          : "هیچ پسوندی تنظیم نشده؛ هیچ فایلی فقط به‌خاطر پسوندش زیپ نمی‌شود."),
+      markup: { inline_keyboard: rows },
     };
   }
   channelList(channels, page, onlyLocked) {
@@ -7628,6 +7765,29 @@ export class MtProtoState {
         : `⚠️ ${esc(r.error)}`);
       return true;
     }
+    if (flow.step === "await-compress-ext") {
+      const ext = normalizeCompressExt(trimmed);
+      if (!ext) {
+        await send("⚠️ پسوند معتبر نیست. فقط پسوند را بفرست، مثل <code>apk</code> یا <code>.ovpn</code> (لغو: /cancel)");
+        return false;
+      }
+      const settings = await this.settings();
+      const exts = compressExts(settings);
+      if (exts.includes(ext)) {
+        const view = this.compressExtView(settings);
+        await send(`پسوند <code>.${esc(ext)}</code> از قبل هست.\n\n${view.text}`, view.markup);
+        return true;
+      }
+      if (exts.length >= MAX_COMPRESS_EXTS) {
+        await send(`⚠️ حداکثر ${MAX_COMPRESS_EXTS} پسوند می‌شود تنظیم کرد؛ اول یکی را حذف کن.`);
+        return false;
+      }
+      settings.compressExts = [...exts, ext];
+      await this.saveSettings(settings, true);
+      const view = this.compressExtView(settings);
+      await send(`✅ پسوند <code>.${esc(ext)}</code> اضافه شد؛ فایل‌های .${esc(ext)} از این به بعد زیپ رمزدار می‌آیند.\n\n${view.text}`, view.markup);
+      return true;
+    }
     if (flow.step === "await-template") {
       const tpl = await this.templateSettings();
       const value = trimmed === "-" ? "" : trimmed.slice(0, 300);
@@ -7761,6 +7921,9 @@ export class MtProtoState {
       } else if (text === "/template") {
         const view = this.templateView(await this.templateSettings());
         await send(view.text, view.markup);
+      } else if (text === "/extensions" || text === "/zipext") {
+        const view = this.compressExtView(settings);
+        await send(view.text, view.markup);
       } else if (text === "/channels") {
         const view = this.channelList(channels, 0, false);
         await send(view.text, view.markup);
@@ -7879,6 +8042,7 @@ export class MtProtoState {
         job.pendingClicked = true;
         job.quotaPending = false;
         const streamable = job.files && job.files.length
+          && !isSmallDocAlbumJob(job)
           && ["direct", "sticker"].includes(job.mode)
           && job.files.every((f) => f.location || f.cached
             || (job.directLink && f.size));
@@ -8003,6 +8167,48 @@ export class MtProtoState {
     else if (parts[0] === "adm") {
       // Legacy limited-admin buttons now open the recipients section.
       view = this.recipientsView(await this.recipients());
+    }
+    else if (data === "zx") {
+      view = this.compressExtView(settings);
+    } else if (data === "zx:add") {
+      await this.put(`admin-flow:${fromId}`, { step: "await-compress-ext" });
+      view = {
+        text: "➕ <b>افزودن پسوند فشرده‌سازی</b>\n\n" +
+          "پسوند فایل را بفرست، مثل <code>apk</code> یا <code>.ovpn</code>.\n" +
+          "فایل‌هایی با این پسوند از این به بعد همیشه زیپ رمزدار می‌آیند.\n(لغو: /cancel)",
+        markup: { inline_keyboard: [[{ text: "⬅️ برگشت", callback_data: "zx" }]] },
+      };
+    } else if (parts[0] === "zx" && parts[1] === "d") {
+      const ext = compressExts(settings)[Number(parts[2])];
+      view = ext ? {
+        text: `🗑 پسوند <code>.${esc(ext)}</code> حذف شود؟\n\nفایل‌های .${esc(ext)} دیگر فقط به‌خاطر پسوندشان زیپ نمی‌شوند.`,
+        markup: { inline_keyboard: [
+          [{ text: "✅ بله، حذف کن", callback_data: `zx:dd:${parts[2]}` }],
+          [{ text: "⬅️ برگشت", callback_data: "zx" }],
+        ]},
+      } : this.compressExtView(settings);
+    } else if (parts[0] === "zx" && parts[1] === "dd") {
+      const exts = compressExts(settings);
+      const ext = exts[Number(parts[2])];
+      if (ext) {
+        settings.compressExts = exts.filter((e) => e !== ext);
+        await this.saveSettings(settings, true);
+        toast = `پسوند .${ext} حذف شد`;
+      }
+      view = this.compressExtView(settings);
+    } else if (data === "zx:reset") {
+      view = {
+        text: "♻️ پسوندهای فشرده‌سازی به پیش‌فرض برگردد؟\n\nفقط <code>.apk</code> می‌ماند و بقیه حذف می‌شوند.",
+        markup: { inline_keyboard: [
+          [{ text: "✅ بله، پیش‌فرض شود", callback_data: "zx:reset:yes" }],
+          [{ text: "⬅️ برگشت", callback_data: "zx" }],
+        ]},
+      };
+    } else if (data === "zx:reset:yes") {
+      settings.compressExts = [...DEFAULT_COMPRESS_EXTS];
+      await this.saveSettings(settings, true);
+      toast = "پسوندها به پیش‌فرض برگشت";
+      view = this.compressExtView(settings);
     }
     else if (data === "tpl") {
       view = this.templateView(await this.templateSettings());
@@ -8167,7 +8373,7 @@ export class MtProtoState {
           "⚙️ کنار هر کانال:\n" +
           `• زیپ روشن/خاموش (پیش‌فرض: خاموش)\n` +
           `• سقف حجم هر پست (پیش‌فرض: ${DEFAULT_CAP_MB}MB)\n` +
-          "• فایل APK همیشه زیپ می‌شود.\n" +
+          "• پسوندهای فشرده‌سازی (پیش‌فرض: .apk) همیشه زیپ رمزدار می‌شوند؛ از منوی اصلی تنظیمشان کن.\n" +
           "• همه زیپ‌ها رمزدارند؛ 🔐 رمز زیپ: 1234\n" +
           "• فایل بزرگ‌تر از ۱۵MB در چند بخش می‌آید: بخش‌های .z01 و .z02 و… و در آخر یک فایل زیپ کوچک؛ همه را در یک پوشه بگذار و فایل زیپ کوچک را با ZArchiver یا RAR یا 7-Zip باز کن تا همه به هم بچسبند و استخراج شوند.\n\n" +
           "🗑 زیر هر پست دکمه «حذف» هست؛ پست از چت و دیتابیس حذف می‌شود و دوباره ارسال نمی‌شود.\n" +
@@ -8225,6 +8431,7 @@ export class MtProtoState {
           "🔘 <b>ارسال با دکمه:</b> خلاصه اول، دانلود با کلیک.\n" +
           "💾 <b>پیام‌های ذخیره‌شده:</b> روشن/خاموش از منوی اصلی.\n" +
           "👥 <b>گیرنده‌ها:</b> مدیریت گیرنده‌ها و کانال‌های ارسالی به آن‌ها.\n" +
+          "🗜 <b>پسوندهای فشرده‌سازی:</b> پسوندهایی که همیشه زیپ رمزدار می‌آیند (پیش‌فرض: .apk)؛ افزودن، حذف و برگشت به پیش‌فرض از منوی اصلی.\n" +
           "🔗 <b>رله گروه‌ها:</b> ساخت، روشن/خاموش و حذف مسیرها.",
       },
       commands: {
@@ -8236,6 +8443,7 @@ export class MtProtoState {
           "<code>/routes</code> — رله گروه‌ها\n" +
           "<code>/recipients</code> — گیرنده‌های پست کانال‌ها\n" +
           "<code>/template</code> — قالب پیام\n" +
+          "<code>/extensions</code> — پسوندهای فشرده‌سازی\n" +
           "<code>/send</code> — ارسال به Saved Messages\n" +
           "<code>/refresh</code> — به‌روزرسانی لیست کانال‌ها\n" +
           "<code>/status</code> — وضعیت ربات\n" +
@@ -8430,6 +8638,7 @@ export class MtProtoState {
       groupRoutesEnabled: routes.filter((r) => r.enabled).length,
       tgBotConfigured: this.tgBotConfigured(),
       deferMedia: !!settings.deferMedia,
+      compressExts: compressExts(settings),
       logsEnabled: settings.logsEnabled !== false,
       savedMonitoring: !!settings.savedMonitoring,
       savedIntervalMs: settings.savedMonitoring ? 10_000 : MONITOR_SLOW_MS,
