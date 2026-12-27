@@ -185,6 +185,44 @@ export function balePollIntervalMs(now, fastUntil, gapMs) {
   return now < (fastUntil || 0) ? (gapMs || 2_000) : BALE_POLL_SLOW_MS;
 }
 const STREAM_PART = PART; // 15MiB download->upload streaming part
+const PART_UPLOAD_STAGGER_MS = 2_500; // 2nd parallel part starts later
+const DELETE_PARALLEL = 5; // concurrent deleteMessage calls
+// Run fn over items with a concurrency cap; failures are isolated
+// per item and returned as settled results in input order.
+export async function mapParallel(items, cap, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(cap, items.length)) },
+    async () => {
+      for (;;) {
+        const i = next++;
+        if (i >= items.length) return;
+        try { out[i] = { status: "fulfilled", value: await fn(items[i], i) }; }
+        catch (reason) { out[i] = { status: "rejected", reason }; }
+      }
+    });
+  await Promise.all(workers);
+  return out;
+}
+// Upload two parts concurrently, but start the second only after a
+// stagger (its download/materialize may run during the stagger via
+// waitStagger), so Bale usually records part N before part N+1 while
+// their network waits still overlap. Both outcomes are always
+// awaited and returned in part order, even if one fails.
+export async function runStaggeredPair(firstFn, secondFn,
+    staggerMs = PART_UPLOAD_STAGGER_MS,
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms))) {
+  const startedAt = Date.now();
+  const waitStagger = async () => {
+    const remain = staggerMs - (Date.now() - startedAt);
+    if (remain > 0) await sleep(remain);
+  };
+  const first = Promise.resolve().then(firstFn);
+  const second = Promise.resolve().then(() => secondFn(waitStagger));
+  const [a, b] = await Promise.allSettled([first, second]);
+  return [a, b];
+}
 const ALBUM_MEMORY_CAP = BALE_UPLOAD_SAFE_BYTES; // never hold >19MB album in RAM
 // upload.getFile requires offset and limit divisible by 1024 (and in
 // precise mode limit must divide offset). Arbitrary byte ranges
@@ -201,6 +239,8 @@ export function alignedGetFileSpecs(start, end) {
   return specs;
 }
 export function concatBytes(parts) {
+  if (!parts.length) return new Uint8Array(0);
+  if (parts.length === 1) return parts[0]; // no copy for single segment
   const total = parts.reduce((a, x) => a + x.length, 0);
   const out = new Uint8Array(total);
   let off = 0;
@@ -225,6 +265,23 @@ export function zipPartLine(partIdx, partCount) {
 // (e.g. file_<random>.mp4.part001), never the original filename. A
 // job already mid-split under the old naming keeps its old prefix so
 // reassembly is not broken; only the part-number caption is added.
+// Estimated Bale part count for a prepared job: zip splits the whole
+// archive, direct splits each oversize file. Albums of single-part
+// files are not "multi-part" and never trigger the ask-first flow.
+export function multipartPartCount(job, zipTotal = null) {
+  const files = (job && job.files) || [];
+  if (!files.length) return 1;
+  if (job.mode === "zip") {
+    const total = zipTotal !== null ? zipTotal
+      : files.reduce((a, f) => a + (f.size || 0), 0);
+    return Math.max(1, Math.ceil(total / PART));
+  }
+  let parts = 0;
+  for (const f of files) {
+    if ((f.size || 0) > PART) parts += Math.ceil(f.size / PART);
+  }
+  return Math.max(1, parts);
+}
 export function splitPartPrefix(file, started) {
   if (file.splitPrefix) return file.splitPrefix;
   if (started) {
@@ -397,16 +454,45 @@ export function fanoutAlbumGroups(files, cap = ALBUM_MEMORY_CAP) {
 }
 
 // ---------- CRC32 (for stored ZIP) ----------
+// Slicing-by-8: eight tables process 8 bytes per step instead of
+// one; output is byte-identical to the classic byte-at-a-time CRC32.
 const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
   let c = n;
   for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
   CRC_TABLE[n] = c;
 }
-function crcUpdate(crc, data) {
+const CRC_TABLES = [CRC_TABLE];
+for (let k = 1; k < 8; k++) {
+  const prev = CRC_TABLES[k - 1];
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    table[n] = (prev[n] >>> 8) ^ CRC_TABLE[prev[n] & 0xff];
+  }
+  CRC_TABLES.push(table);
+}
+export function crcUpdate(crc, data) {
   let c = crc ^ 0xffffffff;
-  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  const len = data.length;
+  let i = 0;
+  const [t0, t1, t2, t3, t4, t5, t6, t7] = CRC_TABLES;
+  for (; i + 8 <= len; i += 8) {
+    const lo = (c ^ (data[i] | (data[i + 1] << 8)
+      | (data[i + 2] << 16) | (data[i + 3] << 24))) >>> 0;
+    const hi = (data[i + 4] | (data[i + 5] << 8)
+      | (data[i + 6] << 16) | (data[i + 7] << 24)) >>> 0;
+    c = (t7[lo & 0xff] ^ t6[(lo >>> 8) & 0xff]
+      ^ t5[(lo >>> 16) & 0xff] ^ t4[lo >>> 24]
+      ^ t3[hi & 0xff] ^ t2[(hi >>> 8) & 0xff]
+      ^ t1[(hi >>> 16) & 0xff] ^ t0[hi >>> 24]) >>> 0;
+  }
+  for (; i < len; i++) c = t0[(c ^ data[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
+}
+export function crcUpdatePieces(crc, pieces) {
+  let out = crc;
+  for (const piece of pieces) out = crcUpdate(out, piece);
+  return out;
 }
 
 const esc = (s) => String(s ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
@@ -839,9 +925,16 @@ export class MtProtoState {
         job.quotaDeferred = false;
         if (job.stage === "pending" && job.quotaPending) {
           job.quotaPending = false;
-          job.pendingClicked = true;
-          job.stage = "prepare";
-          delete job.pendingExpiresAt;
+          if (job.multipartAsk && !job.pendingClicked) {
+            // Still needs the owner's دانلود و ارسال tap; keep the
+            // summary pending another 48h instead of auto-sending.
+            job.pendingExpiresAt = Date.now() + 48 * 3600_000;
+            job.readyAt = job.pendingExpiresAt;
+          } else {
+            job.pendingClicked = true;
+            job.stage = "prepare";
+            delete job.pendingExpiresAt;
+          }
         }
         job.readyAt = Date.now();
         await this.saveJob(job, true);
@@ -1490,12 +1583,12 @@ export class MtProtoState {
     for (const h of hits || []) delete cache[h.key];
     this.fileCacheDirty = true;
   }
-  async recordDelivery(job, method, result) {
+  async recordDelivery(job, method, result, opts = {}) {
     const ids = (Array.isArray(result) ? result : [result])
       .map((m) => m && m.message_id).filter((v) => v !== undefined && v !== null);
     // Remember every message sent to the owner for this job so the
     // recipient fan-out can copyMessage them without re-uploading.
-    if (job && ids.length && job.kind !== "fanout") {
+    if (job && ids.length && job.kind !== "fanout" && !opts.skipSentIds) {
       job.sentIds = [...(job.sentIds || []), ...ids];
       // postmsgs mapping persists once in completeJob.
     }
@@ -1507,6 +1600,25 @@ export class MtProtoState {
     };
     this.lastDeliveryDirty = true;
     console.log("bale delivered", method, "message_ids", ids.join(","));
+  }
+  // Multipart delivery with ordered sentIds: a parallel part that
+  // lands before its predecessor is held in partSentIds and flushed
+  // into sentIds only in part order, so recipient copies and the
+  // delete mapping keep part order even after an out-of-order retry.
+  async recordPartDelivery(job, key, nextKey, method, result) {
+    await this.recordDelivery(job, method, result, { skipSentIds: true });
+    const ids = (Array.isArray(result) ? result : [result])
+      .map((m) => m && m.message_id).filter((v) => v !== undefined && v !== null);
+    if (!job.partSentIds) job.partSentIds = {};
+    if (!job.partSentCursor) job.partSentCursor = key;
+    job.partSentIds[key] = { ids, nextKey };
+    while (job.partSentCursor && job.partSentIds[job.partSentCursor]) {
+      const cur = job.partSentIds[job.partSentCursor];
+      job.sentIds = [...(job.sentIds || []), ...cur.ids];
+      delete job.partSentIds[job.partSentCursor];
+      job.partSentCursor = cur.nextKey;
+    }
+    if (!Object.keys(job.partSentIds).length) delete job.partSentIds;
   }
   async deliveredMap(channelId) {
     if (!this.deliveredMapMem) this.deliveredMapMem = new Map();
@@ -2033,16 +2145,28 @@ export class MtProtoState {
       || await this.get(key, null);
     const ids = (rec && rec.ids) || [];
     const chatId = (rec && rec.chatId) || this.adminId();
-    let deleted = 0;
-    for (const id of ids) {
+    // Delete all of the post's Bale messages concurrently (cap 5);
+    // one failure never blocks the rest, transient failures retry
+    // once after retry_after/backoff. DB cleanup + tombstone below
+    // run regardless, exactly as before.
+    const results = await mapParallel(ids, DELETE_PARALLEL, async (id) => {
       try {
         await this.bale("deleteMessage", { chat_id: chatId, message_id: id });
-        deleted++;
       } catch (err) {
-        console.error("deleteMessage failed", id,
-          String((err && err.message) || err).slice(0, 120));
+        if (classifyBaleError(err) !== "transient") throw err;
+        const wait = Math.min(10_000,
+          ((err && err.baleRetryAfter) || 1) * 1000);
+        await new Promise((r) => setTimeout(r, wait));
+        await this.bale("deleteMessage", { chat_id: chatId, message_id: id });
       }
-    }
+      return id;
+    });
+    let deleted = 0;
+    results.forEach((r, i) => {
+      if (r.status === "fulfilled") deleted++;
+      else console.error("deleteMessage failed", ids[i],
+        String((r.reason && r.reason.message) || r.reason).slice(0, 120));
+    });
     const msgIds = (rec && rec.msgIds) || [Number(msgId)];
     for (const m of msgIds) {
       await this.del(`delivered:${channelId}:${m}`);
@@ -3927,13 +4051,19 @@ export class MtProtoState {
       caption: job.caption || "", postLink,
       replyLink: this.replyLinkFor(job),
     });
-    const result = await this.baleSend(esc(text), {
-      inline_keyboard: [[{
-        text: "⬇️ دانلود پست", callback_data: `dl:${job.id}`,
-      }]],
+    const partCount = job.partCountEstimate || 1;
+    const fullText = partCount > 1
+      ? `${text}\n📦 فایل چندبخشی است: ${faNum(partCount)} بخش`
+        + (job.multipartAsk ? "\nدانلود و ارسال شود؟" : "")
+      : text;
+    const result = await this.baleSend(esc(fullText), {
+      inline_keyboard: [[
+        { text: "⬇️ دانلود و ارسال", callback_data: `dl:${job.id}` },
+        { text: "❌ لغو", callback_data: `dlc:${job.id}` },
+      ]],
     });
     job.summaryMsgId = result && result.message_id;
-    job.summaryText = text;
+    job.summaryText = fullText;
   }
 
   // ---------- job preparation ----------
@@ -4039,6 +4169,12 @@ export class MtProtoState {
       job.captionOverflow = caption;
       job.captionTextIdx = 0;
     }
+    // Multi-part files ask the owner first (channel/saved/group
+    // monitored posts only; manual/direct links are user-initiated).
+    job.partCountEstimate = multipartPartCount(job,
+      job.mode === "zip" ? this.zipSegments(job).total : null);
+    job.multipartAsk = !job.manualLink && !job.directLink
+      && job.partCountEstimate > 1;
     // Quota rescue >70%: large media becomes summary+button/deferred
     // (auto-resumes on reset); >90% anything over 5MB waits in queue.
     const rescueLevel = this.quotaRescueLevelMem || this.quotaLevel();
@@ -4059,7 +4195,7 @@ export class MtProtoState {
     // Pending records live 48h in DO (job stage "pending").
     const settings = await this.settings();
     if (files.length && !job.pendingClicked
-        && (job.directLink || settings.deferMedia)) {
+        && (job.directLink || settings.deferMedia || job.multipartAsk)) {
       job.stage = "pending";
       job.pendingExpiresAt = Date.now() + 48 * 3600_000;
       job.readyAt = job.pendingExpiresAt;
@@ -4131,6 +4267,68 @@ export class MtProtoState {
         }
         pos += take;
       }
+    };
+    if (this.ctx.storage.transactionSync) this.ctx.storage.transactionSync(write);
+    else write();
+  }
+
+  // Store buffered download pieces without first concatenating the
+  // whole buffer: rows are assembled only at row granularity (one
+  // copy into the DB blob), and a piece that exactly fills a row is
+  // stored as a subarray with no copy at all. Row-write count is
+  // identical to storeChunk on the joined bytes.
+  storeChunkPieces(job, fileIdx, offset, pieces, opts = {}) {
+    const rowSize = opts.rowSize || this.rowSize(job, fileIdx);
+    const fileSize = opts.fileSize !== undefined ? opts.fileSize
+      : (job.files[fileIdx].size || 0);
+    const write = () => {
+      let pos = offset;
+      let rowIdx = Math.floor(pos / rowSize);
+      let rowSegs = [];
+      let rowEnd = 0;
+      const flushRow = () => {
+        if (!rowEnd) return;
+        const rowStart = rowIdx * rowSize;
+        const isLast = rowStart + rowEnd >= fileSize;
+        if (rowSegs.length === 1 && rowSegs[0].off === 0
+            && (rowEnd === rowSize || isLast || opts.exactPartial)) {
+          this.sqlExec(
+            "INSERT OR REPLACE INTO chunks (job,file,idx,data) VALUES (?,?,?,?)",
+            job.id, fileIdx, rowIdx, rowSegs[0].data);
+        } else {
+          const row = new Uint8Array(
+            opts.exactPartial || (rowSegs[0].off === 0 && isLast)
+              ? rowEnd : rowSize);
+          if (rowSegs[0].off > 0) {
+            const existing = this.sqlOne(
+              "SELECT data FROM chunks WHERE job=? AND file=? AND idx=?",
+              job.id, fileIdx, rowIdx);
+            if (existing) row.set(new Uint8Array(existing.data));
+          }
+          for (const seg of rowSegs) row.set(seg.data, seg.off);
+          const stored = (isLast || opts.exactPartial)
+              && rowSegs[0].off === 0
+            ? row.subarray(0, rowEnd) : row;
+          this.sqlExec(
+            "INSERT OR REPLACE INTO chunks (job,file,idx,data) VALUES (?,?,?,?)",
+            job.id, fileIdx, rowIdx, stored);
+        }
+        rowSegs = []; rowEnd = 0;
+      };
+      for (const piece of pieces) {
+        let p = 0;
+        while (p < piece.length) {
+          const curRow = Math.floor(pos / rowSize);
+          if (curRow !== rowIdx) { flushRow(); rowIdx = curRow; }
+          const rowOff = pos - rowIdx * rowSize;
+          const take = Math.min(rowSize - rowOff, piece.length - p);
+          rowSegs.push({ off: rowOff, data: piece.subarray(p, p + take) });
+          rowEnd = Math.max(rowEnd, rowOff + take);
+          pos += take; p += take;
+          if (rowOff + take >= rowSize) flushRow();
+        }
+      }
+      flushRow();
     };
     if (this.ctx.storage.transactionSync) this.ctx.storage.transactionSync(write);
     else write();
@@ -4225,9 +4423,9 @@ export class MtProtoState {
         sess.pump = (async () => {
           const flush = () => {
             if (!sess.buf.length) return;
-            const joined = concatBytes(sess.buf);
-            this.storeRawChunk(job, 100 + i, sess.outOff, joined, job.rawRowSize);
-            sess.outOff += joined.length;
+            this.storeChunkPieces(job, 100 + i, sess.outOff, sess.buf,
+              { rowSize: job.rawRowSize, fileSize: 0, exactPartial: true });
+            sess.outOff += sess.bufBytes;
             sess.buf = []; sess.bufBytes = 0;
           };
           for (;;) {
@@ -4298,10 +4496,10 @@ export class MtProtoState {
       if (!dlBufBytes) return;
       const file = job.files[dlBufFileIdx];
       let off = file.downloaded;
-      const joined = concatBytes(dlBuf); // one true 4MB-row store, not 1MB pieces
-      this.storeChunk(job, dlBufFileIdx, off, joined);
-      file.crc = crcUpdate(file.crc || 0, joined);
-      off += joined.length;
+      // Row-granular store + CRC over pieces: no joined copy.
+      this.storeChunkPieces(job, dlBufFileIdx, off, dlBuf);
+      file.crc = crcUpdatePieces(file.crc || 0, dlBuf);
+      off += dlBufBytes;
       file.downloaded = off;
       dlBuf = []; dlBufBytes = 0;
       await this.saveJob(job, forceSave);
@@ -4676,7 +4874,10 @@ export class MtProtoState {
       if (data.length < end - start) throw new Error("direct range short read");
       return data;
     }
-    const parts = [];
+    // Preallocate the exact range and copy each chunk in once,
+    // instead of collecting pieces and concatenating (second copy).
+    const out = new Uint8Array(end - start);
+    let written = 0;
     // Align down to a 1024 boundary; discard the prefix bytes.
     // (Previously an arbitrary zip-segment offset shrank limit below
     // 1024 and Telegram answered rpc 400 OFFSET_INVALID.)
@@ -4716,14 +4917,14 @@ export class MtProtoState {
       }
       const usable = data.subarray(Math.min(skip, data.length));
       const take = usable.subarray(0, Math.min(usable.length, end - offset - skip));
-      if (take.length) parts.push(take);
+      if (take.length) { out.set(take, written); written += take.length; }
       offset += data.length;
       skip = 0;
       if (data.length < limit && offset < end) {
         throw new Error("file range short read");
       }
     }
-    return concatBytes(parts);
+    return written === out.length ? out : out.subarray(0, written);
   }
   centralBytes(e, nameBytes, crc) {
     const cd = new DataView(new ArrayBuffer(46));
@@ -4796,8 +4997,9 @@ export class MtProtoState {
     }
     return { parts, total, partCount: Math.ceil(total / partSize), crcCommit };
   }
-  commitStreamCrc(job) {
-    const commit = this.streamCrcCommit && this.streamCrcCommit.get(job.id);
+  commitStreamCrc(job, commitMap = null) {
+    const commit = commitMap
+      || (this.streamCrcCommit && this.streamCrcCommit.get(job.id));
     if (!commit) return;
     for (const [i, st] of commit) {
       if (job.files[i]) {
@@ -4813,6 +5015,7 @@ export class MtProtoState {
   switchToStoredDownload(job) {
     job.stage = "download";
     job.fileIdx = 0; job.partIdx = 0;
+    delete job.partDone; delete job.partSentIds; delete job.partSentCursor;
     delete job.partSize;
     for (const f of job.files || []) {
       f.downloaded = 0; f.done = false; f.crc = 0; delete f.crcUpTo;
@@ -4867,6 +5070,293 @@ export class MtProtoState {
     const room = 1024 - linksText.length - 2;
     if (room > 40) return `${trunc(other, room)}\n${linksText}`;
     return trunc(full, 1024);
+  }
+
+  partKey(fileIdx, partIdx) { return `${fileIdx || 0}:${partIdx || 0}`; }
+  // Advance past parts already delivered out of order by a parallel
+  // pair (partDone), so a retry never resends them. Returns true
+  // when the job finished, false to keep uploading, null if the
+  // current part still needs uploading.
+  async normalizePartDone(job) {
+    if (!job.partDone || !job.partDone.length) return null;
+    let advanced = false;
+    for (;;) {
+      const key = this.partKey(job.fileIdx || 0, job.partIdx || 0);
+      const at = job.partDone.indexOf(key);
+      if (at < 0) break;
+      job.partDone.splice(at, 1);
+      advanced = true;
+      if (job.mode === "zip") {
+        const partCount = this.zipPartCount(job);
+        job.partIdx++;
+        if (job.partIdx >= partCount) {
+          if (!job.partDone.length) delete job.partDone;
+          return this.completeJob(job);
+        }
+      } else {
+        const file = (job.files || [])[job.fileIdx || 0];
+        if (!file) break;
+        const partCount = Math.max(1, Math.ceil(file.size / PART));
+        job.partIdx++;
+        if (job.partIdx >= partCount) {
+          job.partIdx = 0;
+          job.fileIdx = (job.fileIdx || 0) + 1;
+          if ((job.fileIdx || 0) >= (job.files || []).length) {
+            if (!job.partDone.length) delete job.partDone;
+            return this.finishUpload(job);
+          }
+        }
+      }
+    }
+    if (!job.partDone.length) delete job.partDone;
+    if (advanced) { await this.saveJob(job, true); return false; }
+    return null;
+  }
+  zipPartCount(job) {
+    const { total } = this.zipSegments(job,
+      { descriptor: job.stage === "stream" });
+    return Math.ceil(total / (job.partSize || PART));
+  }
+  async prepareZipPartDesc(job, idx, baseCrc = null) {
+    const fb = job.docFallback || 0;
+    let parts, partCount, crcCommit = null;
+    if (job.stage === "stream") {
+      const pf = this.partPrefetch && this.partPrefetch.get(job.id);
+      let mat = null;
+      if (pf && pf.kind === "zip" && pf.partIdx === idx && pf.fb === fb) {
+        this.partPrefetch.delete(job.id);
+        mat = await pf.promise.catch(() => null);
+      }
+      if (!mat) mat = await this.materializeStreamZipPart(job, idx, baseCrc);
+      ({ parts, partCount, crcCommit } = mat);
+    } else {
+      ({ parts, partCount } = this.zipPartBytes(job, idx));
+    }
+    if (!job.zipBase) job.zipBase = randomZipBase();
+    return { kind: "zip", fileIdx: 0, idx, partCount, parts, crcCommit, fb,
+      key: this.partKey(0, idx),
+      nextKey: idx + 1 < partCount ? this.partKey(0, idx + 1) : null };
+  }
+  zipPartForm(job, desc) {
+    const fb = desc.fb;
+    const txtOuter = fb === 3 || fb === 4 || fb === 6;
+    const ext = txtOuter ? "txt" : "zip";
+    const mime = fb === 0 ? "application/zip"
+      : txtOuter ? "text/plain" : "application/octet-stream";
+    const partTag = `part${String(desc.idx + 1).padStart(3, "0")}`;
+    const name = desc.partCount > 1
+      ? `${job.zipBase}.${partTag}.${ext}` : `${job.zipBase}.${ext}`;
+    const form = new FormData();
+    form.append("chat_id", this.adminId());
+    form.append("document", new Blob(desc.parts, { type: mime }), name);
+    const notes = [];
+    if (desc.idx === 0 && fb >= 2) {
+      const renamed = (job.files || [])
+        .filter((f) => neutralInnerName(f.fileName || "") !== (f.fileName || ""))
+        .map((f) => `${f.fileName} ← ${neutralInnerName(f.fileName)}`);
+      if (renamed.length) {
+        notes.push(`⚠️ بله فایل اصلی را رد کرد؛ نام داخل زیپ تغییر کرد (${renamed.join("، ")}). بعد از استخراج، پسوند را به حالت اول برگردان.`);
+      }
+    }
+    if (desc.idx === 0 && fb >= 8) notes.push("🔐 زیپ رمزدار است؛ رمز: 1234");
+    if (desc.idx === 0 && txtOuter) {
+      notes.push("⚠️ پسوند بخش‌ها .txt است؛ بعد از دانلود همه بخش‌ها، آن‌ها را به هم بچسبان و پسوند فایل نهایی را .zip کن.");
+    }
+    form.append("caption", this.captionFor(job, notes.join("\n"),
+      zipPartLine(desc.idx, desc.partCount)));
+    if (desc.idx >= desc.partCount - 1 && this.deleteButton(job)) {
+      form.append("reply_markup", JSON.stringify(this.deleteButton(job)));
+    }
+    return form;
+  }
+  async prepareDirectPartDesc(job, fileIdx, idx) {
+    const file = job.files[fileIdx];
+    const fb = job.docFallback || 0;
+    const partCount = Math.max(1, Math.ceil(file.size / PART));
+    const start = idx * PART;
+    const end = Math.min(file.size, start + PART);
+    let data;
+    if (job.stage === "stream") {
+      const pf = this.partPrefetch && this.partPrefetch.get(job.id);
+      if (pf && pf.kind === "direct" && pf.fileIdx === fileIdx
+          && pf.partIdx === idx) {
+        this.partPrefetch.delete(job.id);
+        data = await pf.promise.catch(() => null);
+      }
+      if (!data) data = await this.downloadRange(job, fileIdx, start, end);
+    } else {
+      data = this.readRange(job, fileIdx, start, end);
+    }
+    const name = splitPartName(file, idx, partCount, fb, idx > 0);
+    const nextKey = idx + 1 < partCount ? this.partKey(fileIdx, idx + 1)
+      : (fileIdx + 1 < (job.files || []).length
+        ? this.partKey(fileIdx + 1, 0) : null);
+    return { kind: "direct", fileIdx, idx, partCount, data, file, fb, name,
+      key: this.partKey(fileIdx, idx), nextKey };
+  }
+  directPartForm(job, desc) {
+    const fb = desc.fb;
+    const blobMime = fb >= 1
+      ? (fb >= 3 ? "text/plain" : "application/octet-stream")
+      : (desc.file.mime || "application/octet-stream");
+    const form = new FormData();
+    form.append("chat_id", this.adminId());
+    form.append("document",
+      new Blob([desc.data], { type: blobMime }), desc.name);
+    const notes = [];
+    if (fb >= 1 && desc.idx === 0) {
+      notes.push(`⚠️ بله فایل «${desc.file.fileName}» را با نام اصلی رد کرد؛ با نام جایگزین ارسال شد.`);
+    }
+    form.append("caption", this.captionFor(job, notes.join("\n"),
+      zipPartLine(desc.idx, desc.partCount)));
+    if (desc.fileIdx >= (job.files || []).length - 1
+        && desc.idx >= desc.partCount - 1 && this.deleteButton(job)) {
+      form.append("reply_markup", JSON.stringify(this.deleteButton(job)));
+    }
+    return form;
+  }
+  startPartPrefetch(job, desc) {
+    // Pipeline: fetch the part after the pair while both upload.
+    // Buffered parts are capped at 3 (pair + this prefetch).
+    if (!this.partPrefetch) this.partPrefetch = new Map();
+    if (desc.kind === "zip") {
+      const idx = desc.idx + 1;
+      if (idx >= desc.partCount || job.stage !== "stream") return;
+      const promise = this.materializeStreamZipPart(job, idx, desc.crcCommit);
+      promise.catch(() => {});
+      this.partPrefetch.set(job.id,
+        { kind: "zip", partIdx: idx, fb: desc.fb, promise });
+      return;
+    }
+    if (job.stage !== "stream") return;
+    let fileIdx = desc.fileIdx, idx = desc.idx + 1;
+    if (idx >= desc.partCount) { fileIdx++; idx = 0; }
+    const nf = (job.files || [])[fileIdx];
+    if (!nf || nf.sticker) return;
+    const start = idx * PART;
+    const end = Math.min(nf.size, start + PART);
+    if (end <= start) return;
+    const promise = this.downloadRange(job, fileIdx, start, end);
+    promise.catch(() => {});
+    this.partPrefetch.set(job.id,
+      { kind: "direct", fileIdx, partIdx: idx, promise });
+  }
+  // Staggered parallel upload of parts N and N+1 (zip or direct
+  // split). Returns true (job done), false (more parts), or null
+  // when the pair path does not apply and the single-step path
+  // should run. Only fallback levels whose next level keeps the
+  // same part boundaries are paired, so a permission_denied can
+  // advance the ladder once without invalidating a delivered part.
+  async uploadPairStep(job) {
+    const fb = job.docFallback || 0;
+    if (fb > 2 || job.baleCache) return null;
+    if (job.stage !== "stream" && job.stage !== "upload") return null;
+    const idx = job.partIdx || 0;
+    const fileIdx = job.fileIdx || 0;
+    let kind = null, partCount = 0;
+    if (job.mode === "zip") {
+      if (job.stage === "stream" && fb >= 2) return null;
+      kind = "zip";
+      partCount = this.zipPartCount(job);
+    } else if (job.mode === "direct") {
+      const file = (job.files || [])[fileIdx];
+      if (!file || file.sticker || job.hasSticker) return null;
+      kind = "direct";
+      partCount = Math.max(1, Math.ceil(file.size / PART));
+    } else return null;
+    if (idx + 1 >= partCount) return null;
+    if ((job.partDone || []).includes(this.partKey(fileIdx, idx + 1))) {
+      return null; // second already delivered; single path + normalize
+    }
+    const hadZipBase = !!job.zipBase;
+    const file0 = (job.files || [])[fileIdx];
+    const hadPrefix = !!(file0 && file0.splitPrefix);
+    const d1 = kind === "zip"
+      ? await this.prepareZipPartDesc(job, idx)
+      : await this.prepareDirectPartDesc(job, fileIdx, idx);
+    if ((!hadZipBase && job.zipBase)
+        || (!hadPrefix && file0 && file0.splitPrefix)) {
+      await this.saveJob(job, true); // persist random name before send
+    }
+    let d2 = null;
+    if (!job.partSentCursor) job.partSentCursor = d1.key;
+    const settled = await runStaggeredPair(
+      async () => this.bale("sendDocument", null,
+        kind === "zip" ? this.zipPartForm(job, d1)
+          : this.directPartForm(job, d1)),
+      async (waitStagger) => {
+        // Download/materialize part N+1 during part N's upload and
+        // the stagger, then start its upload a bit later.
+        d2 = kind === "zip"
+          ? await this.prepareZipPartDesc(job, idx + 1, d1.crcCommit)
+          : await this.prepareDirectPartDesc(job, fileIdx, idx + 1);
+        await waitStagger();
+        this.startPartPrefetch(job, d2);
+        return this.bale("sendDocument", null,
+          kind === "zip" ? this.zipPartForm(job, d2)
+            : this.directPartForm(job, d2));
+      });
+    const descs = [d1, d2];
+    let permission = false;
+    let firstError = null;
+    let anySuccess = false;
+    for (let i = 0; i < 2; i++) {
+      const s = settled[i];
+      const desc = descs[i];
+      if (s.status === "fulfilled") {
+        anySuccess = true;
+        const label = kind === "zip"
+          ? `sendDocument(zip${fb ? `-fb${fb}` : ""})`
+          : (fb ? `sendDocument(fb${fb})` : "sendDocument");
+        await this.recordPartDelivery(job, desc.key, desc.nextKey,
+          label, s.value);
+      } else {
+        console.error("bale parallel part failed", kind, desc && desc.idx,
+          String((s.reason && s.reason.message) || s.reason).slice(0, 160));
+        if (isBalePermissionDenied(s.reason)) permission = true;
+        else if (!firstError) firstError = s.reason;
+      }
+    }
+    if (kind === "zip") {
+      if (settled[1].status === "fulfilled" && d2) {
+        this.commitStreamCrc(job, d2.crcCommit);
+      } else if (settled[0].status === "fulfilled") {
+        this.commitStreamCrc(job, d1.crcCommit);
+      }
+    }
+    const bothOk = settled.every((s) => s.status === "fulfilled");
+    if (bothOk) {
+      job.partIdx = idx + 2;
+    } else if (settled[0].status === "fulfilled") {
+      job.partIdx = idx + 1;
+    } else if (settled[1].status === "fulfilled" && d2) {
+      // Out-of-order delivery: remember it durably so the retry of
+      // part N never resends part N+1.
+      job.partDone = [...new Set([...(job.partDone || []), d2.key])];
+      job.partIdx = idx;
+    }
+    if (permission) {
+      job.docFallback = fb + 1;
+      if (this.partPrefetch) this.partPrefetch.delete(job.id);
+      console.error("bale parallel permission_denied, fallback level",
+        job.docFallback, "part", job.partIdx);
+    }
+    if (bothOk && job.partIdx >= partCount) {
+      if (kind === "zip") return this.completeJob(job);
+      job.partIdx = 0;
+      job.fileIdx = fileIdx + 1;
+      if (job.fileIdx >= (job.files || []).length) {
+        return this.finishUpload(job);
+      }
+      await this.saveJob(job);
+      return false;
+    }
+    // Partial success / fallback state must survive a restart
+    // without resending a delivered part; clean pairs keep the
+    // every-4-parts progress throttle.
+    await this.saveJob(job, !bothOk || permission);
+    if (firstError) throw firstError;
+    return false;
   }
 
   async uploadOneStep(job) {
@@ -5094,6 +5584,10 @@ export class MtProtoState {
             job.partIdx = 0;
             delete job.partSize;
           }
+          if (job.partIdx === 0) {
+            delete job.partDone; delete job.partSentIds;
+            delete job.partSentCursor;
+          }
           if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale zip permission_denied, fallback level",
             job.docFallback, "part", job.partIdx);
@@ -5102,7 +5596,9 @@ export class MtProtoState {
         }
         throw err;
       }
-      await this.recordDelivery(job, `sendDocument(zip${fb ? `-fb${fb}` : ""})`, result);
+      await this.recordPartDelivery(job, this.partKey(0, job.partIdx),
+        job.partIdx + 1 < partCount ? this.partKey(0, job.partIdx + 1) : null,
+        `sendDocument(zip${fb ? `-fb${fb}` : ""})`, result);
       this.commitStreamCrc(job);
       job.partIdx++;
       if (job.partIdx >= partCount) return this.completeJob(job);
@@ -5320,6 +5816,8 @@ export class MtProtoState {
             job.fileIdx = 0;
             job.partIdx = 0;
             delete job.partSize;
+            delete job.partDone; delete job.partSentIds;
+            delete job.partSentCursor;
           }
           if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale direct permission_denied, fallback level",
@@ -5332,7 +5830,17 @@ export class MtProtoState {
         if (attempt === attempts[attempts.length - 1]) throw err;
       }
     }
-    await this.recordDelivery(job, usedLabel, result);
+    if (partCount > 1 || job.partSentCursor) {
+      const nextKey = job.partIdx + 1 < partCount
+        ? this.partKey(job.fileIdx || 0, job.partIdx + 1)
+        : ((job.fileIdx || 0) + 1 < files.length
+          ? this.partKey((job.fileIdx || 0) + 1, 0) : null);
+      await this.recordPartDelivery(job,
+        this.partKey(job.fileIdx || 0, job.partIdx), nextKey,
+        usedLabel, result);
+    } else {
+      await this.recordDelivery(job, usedLabel, result);
+    }
     if (partCount === 1 && !(job.docFallback > 0)) {
       const used = attempts.find((a) => a.label === usedLabel) || attempts[0];
       await this.baleCacheStore(file, used.method, used.field, result);
@@ -5363,7 +5871,14 @@ export class MtProtoState {
   async uploadStep(job) {
     const deadline = Date.now() + UPLOAD_BURST_MS;
     for (;;) {
-      const done = await this.uploadOneStep(job);
+      const normalized = await this.normalizePartDone(job);
+      if (normalized !== null) {
+        if (normalized || Date.now() >= deadline) return;
+        continue;
+      }
+      const paired = await this.uploadPairStep(job);
+      const done = paired !== null ? paired
+        : await this.uploadOneStep(job);
       if (done || Date.now() >= deadline) return;
     }
   }
@@ -5979,10 +6494,9 @@ export class MtProtoState {
     let buf = [], bufBytes = 0;
     const flushBuf = () => {
       if (!buf.length) return;
-      const joined = concatBytes(buf);
-      this.storeChunk(job, job.fileIdx, file.downloaded, joined);
-      file.crc = crcUpdate(file.crc || 0, joined);
-      file.downloaded += joined.length;
+      this.storeChunkPieces(job, job.fileIdx, file.downloaded, buf);
+      file.crc = crcUpdatePieces(file.crc || 0, buf);
+      file.downloaded += bufBytes;
       buf = []; bufBytes = 0;
     };
     try {
@@ -6999,6 +7513,25 @@ export class MtProtoState {
       const r = await this.deleteDeliveredPost(parts[1], parts[2]);
       toast = r.total ? "🗑 پست حذف شد" : "🗑 حذف شد (پیامی در چت پیدا نشد)";
     }
+    else if (parts[0] === "dlc" && parts[1]) {
+      const job = await this.get(`job:${parts[1]}`, null);
+      if (!job || job.stage !== "pending") {
+        toast = "این پست دیگر در انتظار دانلود نیست.";
+      } else {
+        // Cancel: discard + tombstone so monitoring never re-forwards.
+        for (const m of job.messages || []) {
+          if (/^\d+$/.test(String(job.channelId))) {
+            this.markSeen(job.channelId, m.id);
+          }
+        }
+        await this.deleteJob(job);
+        toast = "❌ لغو شد؛ دانلود نمی‌شود";
+        view = {
+          text: `${esc(job.summaryText || "پست")}\n\n❌ لغو شد؛ دانلود و ارسال نمی‌شود.`,
+          markup: { inline_keyboard: [] },
+        };
+      }
+    }
     else if (parts[0] === "dl" && parts[1]) {
       const job = await this.get(`job:${parts[1]}`, null);
       if (!job || job.stage !== "pending") {
@@ -7309,7 +7842,8 @@ export class MtProtoState {
       links: {
         title: "🔘 <b>ارسال با دکمه و لینک‌ها</b>",
         body:
-          "🔘 <b>ارسال با دکمه:</b> اول خلاصه پست رسانه‌ای می‌آید؛ فایل فقط با دکمه «⬇️ دانلود پست» دانلود می‌شود.\n" +
+          "🔘 <b>ارسال با دکمه:</b> اول خلاصه پست رسانه‌ای می‌آید؛ فایل فقط با دکمه «⬇️ دانلود و ارسال» دانلود می‌شود.\n" +
+          "📦 فایل چندبخشی (بزرگ‌تر از ۱۵MB) همیشه اول خلاصه و دکمه تأیید/لغو می‌آید و بدون تأیید تو دانلود نمی‌شود.\n" +
           "پست معلق تا ۴۸ ساعت نگه داشته می‌شود.\n\n" +
           "🔗 <b>لینک پست تلگرام:</b> لینک t.me را همین‌جا بفرست تا همان پست با آلبوم کامل به بله بیاید.\n\n" +
           "⬇️ <b>لینک مستقیم فایل:</b> لینک http/https فایل را بفرست؛ خلاصه و دکمه دانلود می‌آید.\n" +
