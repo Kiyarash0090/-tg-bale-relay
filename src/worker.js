@@ -1764,8 +1764,10 @@ export class MtProtoState {
   }
   async isDelivered(channelId, msgId) {
     const map = await this.deliveredMap(channelId);
-    if (map && ((map.ids || []).includes(Number(msgId))
-        || Number(msgId) <= (map.maxId || 0))) return true;
+    // Exact ids only: maxId is a watermark, NOT proof every earlier
+    // post was delivered (a missed post below a later delivery must
+    // stay recoverable, never silently treated as delivered).
+    if (map && (map.ids || []).includes(Number(msgId))) return true;
     return !!(await this.get(`delivered:${channelId}:${msgId}`, null));
   }
   // Send any caption overflow text, then finish. Returns true when the
@@ -3449,9 +3451,15 @@ export class MtProtoState {
       // id <= lastAccepted/lastDelivered was already handled. Albums
       // are the exception (parts can arrive out of order / incomplete)
       // and deleted-post tombstones still use seen rows.
+      // Watermark alone must not skip a recent post: if an earlier
+      // post was missed while a later one was accepted/delivered,
+      // the missed one stays recoverable for 48h (dedupe below via
+      // delivered ids / queue / seen). Older posts keep the cheap
+      // watermark skip so history replays cannot duplicate.
       if (!msg.groupedId
           && msg.id <= Math.max(ch.lastAcceptedId || 0,
-            ch.lastDeliveredId || 0)) continue;
+            ch.lastDeliveredId || 0)
+          && (!msg.date || msg.date < Date.now() / 1000 - 48 * 3600)) continue;
       if (this.isSeen(ch.id, msg.id)) continue;
       if (queued.has(`${ch.id}:${msg.id}`)) continue;
       // Published before the resume baseline (i.e. while monitoring
