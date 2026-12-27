@@ -53,7 +53,8 @@ const TG_ADMIN_IDS_DEFAULT = [];
 const ROUTE_COMMANDS = ["/link", "/on", "/off", "/unlink"];
 const CHUNK = 1024 * 1024; // MTProto download chunk (getFile max, % 1024 == 0)
 const DOWNLOAD_BURST_MS = 9_000; // parallel batches per alarm tick (<10s monitor cadence)
-const ALBUM_WAIT_MS = 5_000; // album grouping wait after last item
+const ALBUM_WAIT_MS = 2_500; // album grouping wait after last item
+const ALBUM_WAIT_MAX_MS = 6_000; // hard cap from first item (no reset creep)
 const DOWNLOAD_PARALLEL = 1; // sequential reused connection: 4.38MB/s measured;
 // 8 parallel getFile RPCs immediately trigger FLOOD_WAIT_1
 const UPLOAD_BURST_MS = 9_000; // Bale parts back-to-back per alarm tick
@@ -3493,7 +3494,8 @@ export class MtProtoState {
             // at most ~5s after the last merged item for stragglers
             // (the old 15-20s window made doc albums arrive late).
             job.albumFirstAt = job.albumFirstAt || Date.now();
-            job.readyAt = Date.now() + ALBUM_WAIT_MS;
+            job.readyAt = Math.min(Date.now() + ALBUM_WAIT_MS,
+              job.albumFirstAt + ALBUM_WAIT_MAX_MS);
             await this.saveJob(job);
             await this.noteAccepted(group.ch.id, group.messages);
             for (const m of group.messages) this.markSeen(group.ch.id, m.id);
@@ -3960,18 +3962,69 @@ export class MtProtoState {
     }
   }
 
+  // Fast detection: ONE getDialogs page carries every dialog's top
+  // message id. A locked channel with a new post jumps to the top of
+  // the dialog list, so comparing topMessage against the accepted
+  // watermark detects it in the same 10s check; only changed
+  // channels get a getChannelDifference fetch. This replaces the
+  // ~90s rotating-sweep discovery latency (6 of 52 channels per
+  // check) with <=10s detection at the cost of one extra RPC per
+  // check. The rotating sweep stays as a slower safety net for
+  // channels absent from the first dialogs page / album stragglers.
   async sweepChannels(next, sharedConn = null) {
     const baselineSec = this.monitoringBaselineSec(await this.settings());
     const channels = await this.channels();
     const locked = channels.filter((c) => c.locked && c.kind !== "chat"
       && c.accessHash);
     if (!locked.length) return;
+    const conn = sharedConn || await this.openMonitorConnection();
+    const fetchedIds = new Set();
+    if (Date.now() >= (this.dialogsFloodUntil || 0)
+        && (this.quotaRescueLevelMem || 0) < 2) {
+      try {
+        const res = await conn.call(encodeGetDialogs({ limit: 100 }),
+          { decode: parseDialogsPage, timeoutMs: 25_000 });
+        const byId = new Map(locked.map((c) => [String(c.id), c]));
+        const changed = [];
+        for (const d of res.dialogs) {
+          if (d.peerKind !== "channel") continue;
+          const ch = byId.get(String(d.peerId));
+          if (!ch || !d.topMessage) continue;
+          const watermark = Math.max(ch.lastAcceptedId || 0,
+            ch.lastDeliveredId || 0);
+          if (d.topMessage <= watermark) continue;
+          const top = res.messages.find((m) =>
+            m.peerKind === "channel" && String(m.peerId) === String(d.peerId)
+            && m.id === d.topMessage);
+          // Pre-baseline top post: nothing to fetch (off-period).
+          if (top && baselineSec && top.date && top.date < baselineSec) continue;
+          changed.push(ch);
+        }
+        if (changed.length) {
+          this.lastActivityAt = Date.now();
+          next.lastActivityAt = this.lastActivityAt;
+          for (const ch of changed) fetchedIds.add(String(ch.id));
+          await this.sweepBatch(changed, conn, baselineSec);
+        }
+      } catch (err) {
+        const text = String((err && err.message) || err);
+        const flood = /FLOOD_WAIT_(\d+)/.exec(text);
+        if (flood) {
+          this.dialogsFloodUntil = Date.now() + Number(flood[1]) * 1000;
+          console.error("getDialogs flood, fast detection paused",
+            flood[1], "s; rotating sweep continues");
+        } else {
+          console.error("getDialogs fast detection failed",
+            text.slice(0, 120));
+        }
+      }
+    }
+    // Rotating safety sweep (unchanged cadence), skipping channels
+    // the fast path just fetched this check.
     const idleMs = Date.now() - Math.max(this.lastActivityAt || 0,
       next.lastActivityAt || 0);
     let batchSize = sweepBatchSize(locked.length, idleMs,
       this.quotaRescueLevelMem || this.quotaLevel());
-    // Deep-idle/rescue-90: one channel every few checks (pts retained,
-    // so nothing is missed; main 10s getDifference never slows).
     if ((this.quotaRescueLevelMem || 0) >= 2 || idleMs > 3600_000) {
       this.sweepSkip = (this.sweepSkip || 0) + 1;
       if (this.sweepSkip % 3 !== 0) return;
@@ -3979,10 +4032,15 @@ export class MtProtoState {
     let cursor = next.sweepCursor || 0;
     const batch = [];
     for (let i = 0; i < Math.min(batchSize, locked.length); i++) {
-      batch.push(locked[(cursor + i) % locked.length]);
+      const ch = locked[(cursor + i) % locked.length];
+      if (!fetchedIds.has(String(ch.id))) batch.push(ch);
     }
-    next.sweepCursor = (cursor + batch.length) % locked.length;
-    const conn = sharedConn || await this.openMonitorConnection();
+    next.sweepCursor = (cursor + Math.min(batchSize, locked.length))
+      % locked.length;
+    if (batch.length) await this.sweepBatch(batch, conn, baselineSec);
+  }
+
+  async sweepBatch(batch, conn, baselineSec) {
     let changed = false;
     try {
       // Fetch first differences in parallel waves (cap 4) on the one
