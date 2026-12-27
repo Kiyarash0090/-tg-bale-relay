@@ -297,6 +297,37 @@ export function normalizeFanoutRecipients(job) {
   });
   return job.fanoutRecipients;
 }
+// Bale has NO copyMessages handler (live: "handler not found"), so
+// copying an owner's album message-by-message delivers separate
+// photos to recipients. Albums therefore fan out as a real
+// sendMediaGroup built from the file_ids in the owner's delivered
+// album messages. Returns null unless EVERY item has a file_id.
+export function albumMediaFromResult(result, files) {
+  if (!Array.isArray(result) || result.length !== (files || []).length) return null;
+  const media = [];
+  for (let i = 0; i < files.length; i++) {
+    const type = files[i].kind === "photo" ? "photo" : "video";
+    const m = type === "photo"
+      ? (Array.isArray(result[i].photo)
+        ? result[i].photo[result[i].photo.length - 1] : null)
+      : result[i].video;
+    if (!m || !m.file_id) return null;
+    media.push({ type, fileId: m.file_id });
+  }
+  return media.length > 1 ? media : null;
+}
+export function fanoutAlbumChunks(album) {
+  const chunks = [];
+  const media = (album && album.media) || [];
+  for (let i = 0; i < media.length; i += 10) {
+    chunks.push(media.slice(i, i + 10).map((m, j) => ({
+      type: m.type, media: m.fileId,
+      ...(i === 0 && j === 0 && album.caption
+        ? { caption: album.caption } : {}),
+    })));
+  }
+  return chunks;
+}
 
 // ---------- CRC32 (for stored ZIP) ----------
 const CRC_TABLE = new Uint32Array(256);
@@ -408,6 +439,11 @@ export class MtProtoState {
     this.albumLocks = new Map(); // per-album buffer mutex (concurrent updates)
     this.baleOutageKnown = undefined; // cached: skip storage reads per send
     this.savedCheckMem = 0; this.lastSeenPrune = 0; this.mtPersistAt = 0;
+    // Recipient fan-out is MEMORY-ONLY by owner decision: no DB job,
+    // no delivery record. Restart/outage may lose pending copies.
+    this.fanoutQueue = []; this.fanoutSeq = 0;
+    this.fanoutSeenMem = new Map(); this.fanoutAdopted = false;
+    this.copyMessagesUnsupportedMem = false;
     this.quotaBaselinePending = true; this.channelsPersistAt = 0;
     this.sql = ctx.storage.sql;
     this.sqlExec(`CREATE TABLE IF NOT EXISTS chunks (
@@ -1456,13 +1492,14 @@ export class MtProtoState {
         seenIds.add(String(r.id)); extras.push(r);
       }
       if (extras.length) {
-        await this.enqueue({
+        this.queueFanoutMem({
           kind: "fanout", stage: "fanout",
           channelId: `fanout:${job.channelId}`,
           title: job.title, username: job.username || null,
           messages: job.messages.map((m) => ({ id: m.id })),
           sourceChat: this.adminId(),
           sourceIds: [...job.sentIds],
+          ...(job.albumFanout ? { albumFanout: job.albumFanout } : {}),
           fanoutRecipients: extras.map((r) => ({
             id: String(r.id), title: r.title || null,
             next: 0, attempts: 0, transientAttempts: 0,
@@ -1497,10 +1534,68 @@ export class MtProtoState {
   // messages skip silently.
   async fanoutCopyRecipient(job, r, deadline) {
     const sourceIds = job.sourceIds || [];
+    const album = job.albumFanout;
     while (r.next < sourceIds.length && Date.now() < deadline) {
-      const batch = sourceIds.slice(r.next, r.next + FANOUT_BATCH);
+      // Album segment: one sendMediaGroup per recipient from the
+      // owner's file_ids, so recipients get an album, not singles.
+      if (album && !r.albumDone && r.next >= album.start
+          && r.next < album.start + album.count) {
+        if (r.next > album.start) {
+          // Legacy resume mid-album: earlier items already went as
+          // singles; finish the rest the same way, no re-send.
+          r.albumDone = true;
+        } else {
+          try {
+            let sentCount = 0;
+            for (const chunk of fanoutAlbumChunks(album)) {
+              const result = await this.bale("sendMediaGroup", {
+                chat_id: r.id, media: JSON.stringify(chunk),
+              });
+              const ids = (Array.isArray(result) ? result : [result])
+                .map((m) => m && m.message_id)
+                .filter((v) => v !== undefined && v !== null);
+              if (!ids.length) {
+                const err = new Error("bale sendMediaGroup(fanout): ok but no message_id");
+                err.baleMethod = "sendMediaGroup"; err.baleStatus = 502;
+                throw err;
+              }
+              console.log("bale delivered sendMediaGroup(fanout) message_ids", ids.join(","));
+              r.resultIds = [...(r.resultIds || []), ...ids];
+              sentCount += ids.length;
+              r.next += ids.length;
+              if (ids.length < chunk.length) break; // partial: rest singles
+            }
+            r.albumDone = true;
+            if (sentCount < album.count) r.albumPartial = true;
+            r.attempts = 0; r.transientAttempts = 0; r.readyAt = 0;
+            continue;
+          } catch (err) {
+            const desc = String((err && err.message) || err);
+            if (classifyBaleError(err) === "transient"
+                && r.next === album.start) {
+              r.transientAttempts = (r.transientAttempts || 0) + 1;
+              r.readyAt = Date.now() + (err.baleRetryAfter
+                ? (Number(err.baleRetryAfter) + 1) * 1000
+                : baleBackoffMs(r.transientAttempts - 1));
+              return;
+            }
+            // Permanent rejection (or failure after a partial album):
+            // never re-send the whole album; remaining items copy
+            // singly so the post still arrives.
+            console.log("fanout album rejected, single-copy fallback",
+              desc.slice(0, 120));
+            r.albumDone = true; r.albumFallback = true;
+            continue;
+          }
+        }
+      }
+      let batchEnd = r.next + FANOUT_BATCH;
+      if (album && !r.albumDone && r.next < album.start) {
+        batchEnd = Math.min(batchEnd, album.start);
+      }
+      const batch = sourceIds.slice(r.next, batchEnd);
       try {
-        if (!job.copyMessagesUnsupported && batch.length > 1) {
+        if (!this.copyMessagesUnsupportedMem && batch.length > 1) {
           const result = await this.bale("copyMessages", {
             chat_id: r.id,
             from_chat_id: job.sourceChat,
@@ -1514,7 +1609,7 @@ export class MtProtoState {
             err.baleMethod = "copyMessages"; err.baleStatus = 502;
             throw err;
           }
-          await this.recordDelivery(null, "copyMessages(fanout)", result);
+          console.log("bale delivered copyMessages(fanout) message_ids", ids.join(","));
           r.resultIds = [...(r.resultIds || []), ...ids];
           r.next += batch.length;
         } else {
@@ -1526,7 +1621,7 @@ export class MtProtoState {
                 from_chat_id: job.sourceChat,
                 message_id: sourceId,
               });
-              await this.recordDelivery(null, "copyMessage(fanout)", result);
+              console.log("bale delivered copyMessage(fanout) message_id", result && result.message_id);
               if (result && result.message_id !== undefined) {
                 r.resultIds = [...(r.resultIds || []), result.message_id];
               }
@@ -1551,7 +1646,7 @@ export class MtProtoState {
           // single bad source id from here on.
           console.log("fanout copyMessages rejected, per-item fallback",
             desc.slice(0, 120));
-          job.copyMessagesUnsupported = true;
+          this.copyMessagesUnsupportedMem = true;
           continue;
         }
         if (classifyBaleError(err) === "transient") {
@@ -1579,6 +1674,50 @@ export class MtProtoState {
     }
     if (r.next >= sourceIds.length) r.status = "ok";
   }
+  // Memory-only fan-out queue (owner decision: recipient copies are
+  // NOT recorded in the database). In-process dedupe by
+  // channel+first msg+source ids prevents a re-triggered completeJob
+  // from copying twice in the same process; a restart loses pending
+  // copies (accepted tradeoff).
+  queueFanoutMem(job) {
+    const key = `${job.channelId}:${(job.messages[0] || {}).id || ""}`
+      + `:${(job.sourceIds || []).join(",")}`;
+    const now = Date.now();
+    for (const [k, ts] of this.fanoutSeenMem) {
+      if (now - ts > 6 * 3600_000) this.fanoutSeenMem.delete(k);
+    }
+    if (this.fanoutSeenMem.has(key)) return false;
+    this.fanoutSeenMem.set(key, now);
+    job.id = `fanout-mem-${++this.fanoutSeq}`;
+    this.fanoutQueue.push(job);
+    return true;
+  }
+  async adoptLegacyFanoutJobs() {
+    if (this.fanoutAdopted) return;
+    this.fanoutAdopted = true;
+    // One-time: move pre-existing DB fan-out jobs into memory and
+    // delete their DB records + old recipient delivery records.
+    for (const j of await this.listJobs()) {
+      if (j.kind !== "fanout") continue;
+      this.queueFanoutMem(j);
+      await this.deleteJob(j);
+    }
+    const old = await this.listKv({ prefix: "fanout-delivery:" });
+    for (const k of old.keys()) await this.del(k);
+    if (old.size) console.log("removed legacy fanout delivery records", old.size);
+  }
+  async processFanoutMem() {
+    const job = this.fanoutQueue[0]; // strict post order
+    if (!job) return false;
+    if (!quotaAllowsJob(job, this.quotaRescueLevelMem || 0)) {
+      job.readyAt = Date.now() + 60_000; // rescue: defer in memory
+      return false;
+    }
+    if ((job.readyAt || 0) > Date.now()) return false;
+    const done = await this.fanoutStep(job);
+    if (done) this.fanoutQueue.shift();
+    return true;
+  }
   async fanoutStep(job) {
     const recipients = normalizeFanoutRecipients(job);
     const deadline = Date.now() + 8_000;
@@ -1587,35 +1726,18 @@ export class MtProtoState {
       const ready = recipients.filter((r) => r.status === "pending"
         && (r.readyAt || 0) <= now);
       if (!ready.length) break;
-      // One wave: up to FANOUT_PARALLEL recipients concurrently,
-      // each copying its own batches in order.
       await Promise.all(ready.slice(0, FANOUT_PARALLEL)
         .map((r) => this.fanoutCopyRecipient(job, r, deadline)));
-      // Single durable save per wave (idempotent resume point).
-      await this.saveJob(job, true);
       if (Date.now() >= deadline) break;
     }
     const pending = recipients.filter((r) => r.status === "pending");
     if (pending.length) {
       job.readyAt = Math.min(
         ...pending.map((r) => Math.max(r.readyAt || 0, Date.now() + 100)));
-      await this.saveJob(job, true);
       return false;
     }
-    // Compact delivery record: every recipient's result in ONE row.
-    const channelId = String(job.channelId).replace(/^fanout:/, "");
-    const firstMsg = (job.messages && job.messages[0] && job.messages[0].id)
-      || job.id;
-    await this.put(`fanout-delivery:${channelId}:${firstMsg}`, {
-      at: Date.now(), title: job.title || null,
-      sourceIds: job.sourceIds || [],
-      recipients: Object.fromEntries(recipients.map((r) => [r.id, {
-        status: r.status, ids: r.resultIds || [],
-        ...(r.missing ? { missing: r.missing } : {}),
-        ...(r.error ? { error: r.error } : {}),
-      }])),
-    });
-    await this.deleteJob(job);
+    console.log("fanout done (memory-only)", job.channelId,
+      recipients.map((r) => `${r.id}:${r.status}`).join(","));
     return true;
   }
   // channels.readHistory for delivered posts, batched over one
@@ -1701,6 +1823,9 @@ export class MtProtoState {
         await this.deleteJob(j);
       }
     }
+    this.fanoutQueue = this.fanoutQueue.filter((j) =>
+      !(String(j.channelId) === `fanout:${channelId}`
+        && j.messages.some((m) => msgIds.includes(m.id))));
     const parked = await this.listKv({ prefix: "parked:" });
     for (const [k, v] of parked.entries()) {
       if (v && String(v.channelId) === String(channelId)
@@ -4474,15 +4599,24 @@ export class MtProtoState {
     if (job.baleCache && job.mode !== "zip") {
       try {
         if (job.baleCache.length > 1) {
+          const caption = this.captionFor(job);
           const media = job.baleCache.map((h, i) => ({
             type: h.field === "photo" ? "photo" : "video",
             media: h.fileId,
-            ...(i === 0 ? { caption: this.captionFor(job) } : {}),
+            ...(i === 0 ? { caption } : {}),
           }));
+          const albumStart = (job.sentIds || []).length;
           const result = await this.bale("sendMediaGroup", {
             chat_id: this.adminId(), media: JSON.stringify(media),
           });
           await this.recordDelivery(job, "sendMediaGroup(cache)", result);
+          job.albumFanout = {
+            start: albumStart, count: job.baleCache.length, caption,
+            media: job.baleCache.map((h) => ({
+              type: h.field === "photo" ? "photo" : "video",
+              fileId: h.fileId,
+            })),
+          };
           job.needsDeleteFollowup = true;
         } else {
           const h = job.baleCache[0];
@@ -4627,6 +4761,8 @@ export class MtProtoState {
       files.every((f) => f.size <= PART) &&
       files.reduce((a, f) => a + (f.size || 0), 0) <= BALE_UPLOAD_SAFE_BYTES;
     if (album && !job.partIdx) {
+      const albumCaption = this.captionFor(job);
+      const albumStart = (job.sentIds || []).length;
       const form = new FormData();
       form.append("chat_id", this.adminId());
       const media = [];
@@ -4639,7 +4775,7 @@ export class MtProtoState {
         media.push({
           type: f.kind === "photo" ? "photo" : "video",
           media: `attach://file${i}`,
-          ...(i === 0 ? { caption: this.captionFor(job) } : {}),
+          ...(i === 0 ? { caption: albumCaption } : {}),
         });
       }
       form.append("media", JSON.stringify(media));
@@ -4657,6 +4793,13 @@ export class MtProtoState {
         return false;
       }
       await this.recordDelivery(job, "sendMediaGroup", result);
+      const albumMedia = albumMediaFromResult(result, files);
+      if (albumMedia) {
+        job.albumFanout = {
+          start: albumStart, count: files.length,
+          caption: albumCaption, media: albumMedia,
+        };
+      }
       if (Array.isArray(result)) {
         for (let i = 0; i < Math.min(result.length, files.length); i++) {
           await this.baleCacheStore(files[i],
@@ -4838,7 +4981,7 @@ export class MtProtoState {
         if (job.stage === "relay-download") await this.relayDownloadStep(job);
         else await this.relayUploadStep(job);
       }
-      else if (job.kind === "fanout") await this.fanoutStep(job);
+      else if (job.kind === "fanout") { if (await this.fanoutStep(job)) await this.deleteJob(job); }
       else if (job.stage === "prepare") await this.prepareJob(job);
       else if (job.stage === "download") await this.downloadStep(job);
       else if (job.stage === "stream" || job.stage === "upload") {
@@ -5646,6 +5789,8 @@ export class MtProtoState {
     this.busy = true;
     try {
       await this.loadQuotaCounter();
+      await this.adoptLegacyFanoutJobs().catch((err) =>
+        console.error("fanout adopt failed", String((err && err.message) || err)));
       await this.checkQuotaRescue().catch((err) =>
         console.error("quota rescue tick failed", String((err && err.message) || err)));
       // Relay lane first: group relay is realtime (webhook-driven), so
@@ -5773,6 +5918,10 @@ export class MtProtoState {
         await this.processReadMarks().catch((err) =>
           console.error("read marks failed", String(err && err.message || err)));
       } else if (readyJob) await this.processJobStep(readyJob);
+      else if (await this.processFanoutMem().catch((err) => {
+        console.error("fanout failed", String((err && err.message) || err));
+        return false;
+      })) { /* recipient copies: lowest priority, memory-only */ }
       else if (readDue) {
         await this.processReadMarks().catch((err) =>
           console.error("read marks failed", String(err && err.message || err)));
@@ -5830,9 +5979,13 @@ export class MtProtoState {
           // Idle wake-up: 10s only while something is active
           // (monitoring/saved/jobs); fully idle wakes every 55s.
           const active = settings.monitoring || settings.savedMonitoring
-            || after.length;
+            || after.length || this.fanoutQueue.length;
+          const fanoutDelay = this.fanoutQueue.length
+            ? Math.max(JOB_ALARM_MS,
+              Math.min(...this.fanoutQueue.map((j) => j.readyAt || 0)) - now)
+            : Infinity;
           delay = Math.min(monitorDelay, resyncDelay, jobDelay, readDelay,
-            savedDelay, active ? 10_000 : MONITOR_SLOW_MS);
+            savedDelay, fanoutDelay, active ? 10_000 : MONITOR_SLOW_MS);
         }
         await this.alarmAt(now + delay);
       } catch (err) {
@@ -6959,6 +7112,7 @@ export class MtProtoState {
         ? settings.monitoringResync.remaining.length : 0,
       monitoringLastResyncMs: settings.monitoringLastResyncMs ?? null,
       jobs: jobs.length,
+      fanoutPending: this.fanoutQueue.length,
       jobProgress: jobs.map((j) => ({
         stage: j.stage || null, mode: j.mode || null,
         downloaded: (j.files || []).reduce((a, f) => a + (f.downloaded || 0), 0),
