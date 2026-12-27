@@ -347,6 +347,30 @@ export function fanoutAlbumChunks(album) {
   }
   return chunks;
 }
+// Multipart album groups for recipient fan-out: at most 10 items and
+// at most `cap` total bytes per sendMediaGroup request (Bale's 20MB
+// bot cap, with the existing 19MB safety margin). Returns arrays of
+// file indexes. A single item larger than the cap cannot ride in an
+// album upload at all, so the whole grouping is null and the caller
+// falls back to per-item copies of the owner's messages.
+export function fanoutAlbumGroups(files, cap = ALBUM_MEMORY_CAP) {
+  const groups = [];
+  let group = [];
+  let bytes = 0;
+  for (let i = 0; i < (files || []).length; i++) {
+    const size = files[i].size || 0;
+    if (size > cap) return null;
+    if (group.length && (group.length >= 10 || bytes + size > cap)) {
+      groups.push(group);
+      group = [];
+      bytes = 0;
+    }
+    group.push(i);
+    bytes += size;
+  }
+  if (group.length) groups.push(group);
+  return groups;
+}
 
 // ---------- CRC32 (for stored ZIP) ----------
 const CRC_TABLE = new Uint32Array(256);
@@ -1551,13 +1575,43 @@ export class MtProtoState {
   // recipient; a permanent error retries 3 rounds, then warns the
   // owner naming the recipient and skips it. Owner-deleted source
   // messages skip silently.
+  // Shared album buffers for recipient fan-out: when the whole album
+  // fits the 19MB memory cap, download it from Telegram ONCE and let
+  // every recipient send sendMediaGroup multipart from the same
+  // in-memory buffers (parallel waves of FANOUT_PARALLEL). The
+  // promise lives on the memory-only fan-out job, so concurrent and
+  // later recipients share one download; a failed download clears
+  // the promise so a retry can fetch again. Buffers are dropped
+  // when the fan-out job finishes. Returns null for albums over the
+  // cap (caller streams group-by-group per recipient instead).
+  async fanoutAlbumBuffers(job, album, pseudo) {
+    const tgFiles = album.tgFiles || [];
+    const total = tgFiles.reduce((a, f) => a + (f.size || 0), 0);
+    if (total > ALBUM_MEMORY_CAP) return null;
+    if (!job._albumSharedPromise) {
+      job._albumSharedPromise = (async () => {
+        const buffers = [];
+        for (let i = 0; i < tgFiles.length; i++) {
+          buffers.push(await this.downloadRange(pseudo, i, 0, tgFiles[i].size));
+        }
+        console.log("fanout album downloaded once for recipients",
+          tgFiles.length, "items", total, "bytes");
+        return buffers;
+      })().catch((err) => {
+        job._albumSharedPromise = null;
+        throw err;
+      });
+    }
+    return job._albumSharedPromise;
+  }
   // Album to one recipient as a real media group. First try the
   // owner's Bale file_ids (no bytes); if Bale's owner result had
-  // none, or Bale rejects file_id media, re-download the items
-  // from Telegram and sendMediaGroup multipart attach:// — the
-  // same shape that works for the owner. Singles are only the
-  // caller's last-resort fallback. Returns items delivered;
-  // r.next advances per confirmed chunk, never re-sends.
+  // none, or Bale rejects file_id media, send sendMediaGroup
+  // multipart attach:// from the shared buffers downloaded once
+  // from Telegram (albums over the memory cap stream group-by-group
+  // per recipient). Singles are only the caller's last-resort
+  // fallback. Returns items delivered; r.next advances per
+  // confirmed chunk, never re-sends.
   async sendFanoutAlbum(job, r, album) {
     let sentCount = 0;
     const note = (result, chunkLen, mode) => {
@@ -1603,27 +1657,40 @@ export class MtProtoState {
       channelId: String(job.channelId).replace(/^fanout:/, ""),
       files: tgFiles,
     };
-    for (let base = 0; base < tgFiles.length; base += 10) {
-      const slice = tgFiles.slice(base, base + 10);
+    const groups = fanoutAlbumGroups(tgFiles);
+    if (!groups) {
+      // One item alone exceeds Bale's upload cap: it cannot ride in
+      // a multipart album. Throwing here lets the caller copy the
+      // owner's messages singly (the owner got split parts).
+      throw new Error("fanout album: item exceeds Bale upload cap");
+    }
+    // Whole album within the memory cap: one shared download for
+    // all recipients. Over the cap: download each group per
+    // recipient and drop it after the send, so RAM stays bounded.
+    const shared = await this.fanoutAlbumBuffers(job, album, pseudo);
+    for (const group of groups) {
       const form = new FormData();
       form.append("chat_id", r.id);
       const media = [];
-      for (let i = 0; i < slice.length; i++) {
-        const f = slice[i];
-        const data = await this.downloadRange(pseudo, base + i, 0, f.size);
+      for (let i = 0; i < group.length; i++) {
+        const idx = group[i];
+        const f = tgFiles[idx];
+        const data = shared
+          ? shared[idx]
+          : await this.downloadRange(pseudo, idx, 0, f.size);
         form.append(`file${i}`,
           new Blob([data], { type: f.mime || "application/octet-stream" }),
           f.fileName || `file${i}`);
         media.push({
           type: f.kind === "photo" ? "photo" : "video",
           media: `attach://file${i}`,
-          ...(base === 0 && i === 0 && album.caption
+          ...(idx === 0 && album.caption
             ? { caption: album.caption } : {}),
         });
       }
       form.append("media", JSON.stringify(media));
       const result = await this.bale("sendMediaGroup", null, form);
-      if (!note(result, slice.length, "reupload")) break;
+      if (!note(result, group.length, shared ? "shared" : "reupload")) break;
     }
     return sentCount;
   }
@@ -1792,7 +1859,10 @@ export class MtProtoState {
     }
     if ((job.readyAt || 0) > Date.now()) return false;
     const done = await this.fanoutStep(job);
-    if (done) this.fanoutQueue.shift();
+    if (done) {
+      job._albumSharedPromise = null; // drop shared album buffers
+      this.fanoutQueue.shift();
+    }
     return true;
   }
   async fanoutStep(job) {
