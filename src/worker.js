@@ -154,6 +154,15 @@ for (const level of ["log", "error", "warn"]) {
   };
 }
 const PART = 15 * 1024 * 1024; // Bale upload part size
+// EVERY zip this program sends is password-protected (traditional
+// ZipCrypto, ZArchiver/RAR/7-Zip compatible); the password rides in
+// every part caption. docFallback level 8 = password zip (the first
+// and only zip packaging), 9 = same bytes, .txt outer names, used
+// only if Bale still permission_denies the password zip itself.
+const ZIP_PASSWORD = "1234";
+const ZIP_PASSWORD_FB = 8;
+const ZIP_PASSWORD_TXT_FB = 9;
+const ZIP_PASSWORD_CAPTION = `🔐 رمز زیپ: ${ZIP_PASSWORD}`;
 const PAGE = 8;
 const MONITOR_FAST_MS = 10_000; // near-realtime: monitoring on + >=1 locked
 const MONITOR_SLOW_MS = 55_000; // quota-saving fallback otherwise
@@ -271,7 +280,7 @@ export function spannedFinalLine(dataCount) {
   return `📦 برای استخراج این فایل را باز کنید (${faNum(dataCount)} بخش)`;
 }
 export function zipUploadName(base, idx, partCount, fb = 0, spanned = false) {
-  const txtOuter = fb === 3 || fb === 4 || fb === 6;
+  const txtOuter = fb === 3 || fb === 4 || fb === 6 || fb === ZIP_PASSWORD_TXT_FB;
   const partTag = `part${String(idx + 1).padStart(3, "0")}`;
   if (spanned && partCount > 1) {
     if (idx >= partCount - 1) {
@@ -4083,10 +4092,11 @@ export class MtProtoState {
       replyLink: this.replyLinkFor(job),
     });
     const partCount = job.partCountEstimate || 1;
-    const fullText = partCount > 1
+    const fullText = (partCount > 1
       ? `${text}\n📦 فایل چندبخشی است: ${faNum(partCount)} بخش`
         + (job.multipartAsk ? "\nدانلود و ارسال شود؟" : "")
-      : text;
+      : text)
+      + (job.mode === "zip" ? `\n${ZIP_PASSWORD_CAPTION}` : "");
     const result = await this.baleSend(esc(fullText), {
       inline_keyboard: [[
         { text: "⬇️ دانلود و ارسال", callback_data: `dl:${job.id}` },
@@ -4126,6 +4136,7 @@ export class MtProtoState {
         job.spannedZip = true;
         job.mode = "zip";
       }
+      if (job.mode === "zip") job.docFallback = ZIP_PASSWORD_FB;
       job.partCountEstimate = job.spannedZip
         ? this.zipSegments(job, { spanned: true }).dataDisks
         : Math.max(1, Math.ceil(size / PART));
@@ -4188,7 +4199,7 @@ export class MtProtoState {
       : job.hasSticker && !isApk ? "direct"
       : specials.length ? "direct"
       : (job.forceEncrypted || this.zipEnabled(ch) || isApk) ? "zip" : "direct";
-    if (job.forceEncrypted) job.docFallback = 8;
+    if (job.forceEncrypted) job.docFallback = ZIP_PASSWORD_FB;
     if (job.resumePartIdx && job.mode === "zip") {
       // Recovery of a multipart post whose first parts already
       // reached Bale: skip the ask-first flow, resume at that part,
@@ -4234,6 +4245,8 @@ export class MtProtoState {
       job.spannedZip = true;
       job.mode = "zip";
     }
+    // Every zip is password-protected from the first attempt.
+    if (job.mode === "zip") job.docFallback = ZIP_PASSWORD_FB;
     // Multi-part files ask the owner first (channel/saved/group
     // monitored posts only; manual/direct links are user-initiated).
     job.partCountEstimate = job.isAlbum
@@ -4282,7 +4295,7 @@ export class MtProtoState {
       if (hits) job.baleCache = hits;
     }
     const streamable = files.length && !job.baleCache && !job.forceEncrypted
-      && ["direct", "sticker", "zip"].includes(job.mode)
+      && ["direct", "sticker"].includes(job.mode)
       && files.every((f) => f.location || f.cached);
     job.stage = !files.length || job.baleCache ? "upload"
       : streamable ? "stream" : "download";
@@ -4715,8 +4728,8 @@ export class MtProtoState {
 
   // ---------- ZIP (stored) segments ----------
   // Traditional ZipCrypto (weak, but Bale's content scan cannot read
-  // inside; password is shown in the caption). Last-resort packaging
-  // when every plain variant was permission_denied.
+  // inside; password is shown in the caption). This is the ONLY zip
+  // packaging: every zip is sent password-protected.
   zipCryptoKeys(password) {
     const keys = [0x12345678, 0x23456789, 0x34567890];
     const step = (c) => {
@@ -4756,7 +4769,7 @@ export class MtProtoState {
     while (st.i < job.files.length) {
       const file = job.files[st.i];
       if (!st.keys) {
-        const { keys, step } = this.zipCryptoKeys("1234");
+        const { keys, step } = this.zipCryptoKeys(ZIP_PASSWORD);
         const header = new Uint8Array(12);
         crypto.getRandomValues(header.subarray(0, 11));
         header[11] = ((file.crc || 0) >>> 24) & 0xff;
@@ -4823,22 +4836,31 @@ export class MtProtoState {
         ? `${replyLinkLine(this.replyLinkFor(job))}\n` : "")
       + `\n${job.caption || ""}\n`;
     const postBytes = enc.encode(postText);
+    const passwordZip = (job.docFallback || 0) >= ZIP_PASSWORD_FB;
+    const postCrc = crcUpdate(0, postBytes);
     entries.push({
-      name: "post.txt", size: postBytes.length,
-      crc: crcUpdate(0, postBytes), inline: postBytes,
+      name: "post.txt",
+      flags: passwordZip ? 0x0801 : 0x0800,
+      size: passwordZip ? postBytes.length + 12 : postBytes.length,
+      uncompSize: postBytes.length,
+      crc: postCrc,
+      inline: passwordZip
+        ? this.zipCryptoEncrypt(ZIP_PASSWORD, postCrc, postBytes)
+        : postBytes,
     });
     job.files.forEach((f, i) => {
       // Fallback level 5+: real deflate compression (method 8) —
       // Bale content-scans stored ZIPs and rejects e.g. an .apk
       // entry even renamed; a normally compressed archive is the
       // standard packaging it accepts for other zips.
-      const deflated = (job.docFallback || 0) >= 5 && job.deflated
+      const deflated = (job.docFallback || 0) >= 5
+        && (job.docFallback || 0) < ZIP_PASSWORD_FB && job.deflated
         && job.deflated[i] !== undefined;
-      const encrypted = (job.docFallback || 0) >= 8 && job.encrypted;
+      const encrypted = (job.docFallback || 0) >= ZIP_PASSWORD_FB;
       entries.push({
         flags: (encrypted ? 0x0801 : 0x0800) | (opts.descriptor ? 0x0008 : 0),
-        // Fallback level 2+: blocked inner extension renamed (.apk ->
-        // .bin, same length) after Bale permission_denied on the zip.
+        // Blocked inner extension renamed (.apk -> .bin, same length)
+        // so Bale's scan of the central directory cannot reject it.
         name: (job.docFallback || 0) >= 2
           ? neutralInnerName(f.fileName || `file_${i + 1}`)
           : (f.fileName || `file_${i + 1}`),
@@ -5208,7 +5230,7 @@ export class MtProtoState {
     // number); truncate the rest around them.
     const lines = full.split("\n");
     const keep = (l) => l.startsWith("🔗 ") || l.startsWith("↩️ ")
-      || (priorityLine && l === priorityLine);
+      || l.startsWith("🔐 ") || (priorityLine && l === priorityLine);
     const linkLines = lines.filter(keep);
     const other = lines.filter((l) => !keep(l)).join("\n");
     const linksText = linkLines.join("\n");
@@ -5313,7 +5335,8 @@ export class MtProtoState {
   // jobs: data disks are numbered بخش X از Y (Y = data disks), the
   // small final .zip disk carries the extraction instruction.
   zipCaptionParts(job, idx, partCount, fb) {
-    const txtOuter = fb === 3 || fb === 4 || fb === 6;
+    const txtOuter = fb === 3 || fb === 4 || fb === 6
+      || fb === ZIP_PASSWORD_TXT_FB;
     const spanned = !!job.spannedZip && partCount > 1;
     const isFinal = spanned && idx >= partCount - 1;
     const notes = [];
@@ -5322,12 +5345,10 @@ export class MtProtoState {
         .filter((f) => neutralInnerName(f.fileName || "") !== (f.fileName || ""))
         .map((f) => `${f.fileName} ← ${neutralInnerName(f.fileName)}`);
       if (renamed.length) {
-        notes.push(`⚠️ بله فایل اصلی را رد کرد؛ نام داخل زیپ تغییر کرد (${renamed.join("، ")}). بعد از استخراج، پسوند را به حالت اول برگردان.`);
+        notes.push(`⚠️ نام فایل داخل زیپ تغییر کرده (${renamed.join("، ")}). بعد از استخراج، پسوند را به حالت اول برگردان.`);
       }
     }
-    if ((idx === 0 || isFinal) && fb >= 8) {
-      notes.push("🔐 زیپ رمزدار است؛ رمز: 1234");
-    }
+    if (fb >= ZIP_PASSWORD_FB) notes.push(ZIP_PASSWORD_CAPTION);
     if (isFinal) {
       notes.push(txtOuter
         ? "⚠️ پسوند فایل‌ها .txt است؛ .txt را از همه بردار تا بخش‌ها .z01 و… و این فایل .zip شود، همه را در یک پوشه بگذار و این فایل زیپ را با ZArchiver یا RAR یا 7-Zip باز کن."
@@ -5344,9 +5365,9 @@ export class MtProtoState {
   }
   zipPartForm(job, desc) {
     const fb = desc.fb;
-    const txtOuter = fb === 3 || fb === 4 || fb === 6;
-    const mime = fb === 0 ? "application/zip"
-      : txtOuter ? "text/plain" : "application/octet-stream";
+    const txtOuter = fb === 3 || fb === 4 || fb === 6
+      || fb === ZIP_PASSWORD_TXT_FB;
+    const mime = txtOuter ? "text/plain" : "application/zip";
     const name = zipUploadName(job.zipBase, desc.idx, desc.partCount,
       fb, !!job.spannedZip);
     const form = new FormData();
@@ -5435,20 +5456,23 @@ export class MtProtoState {
   // Staggered parallel upload of parts N and N+1 (zip or direct
   // split). Returns true (job done), false (more parts), or null
   // when the pair path does not apply and the single-step path
-  // should run. Only fallback levels whose next level keeps the
-  // same part boundaries are paired, so a permission_denied can
-  // advance the ladder once without invalidating a delivered part.
+  // should run. Password-zip parts pair from stored encrypted
+  // bytes; a permission_denied restarts once as the same password
+  // zip with .txt outer names, deleting the superseded set.
   async uploadPairStep(job) {
     if (job.crcRebuildUntil
         && (job.crcRebuildIdx || 0) < job.crcRebuildUntil) return null;
     const fb = job.docFallback || 0;
-    if (fb > 2 || job.baleCache) return null;
+    if ((fb > 2 && fb < ZIP_PASSWORD_FB) || job.baleCache) return null;
+    if (job.mode === "zip" && fb >= ZIP_PASSWORD_FB && !job.encrypted) {
+      return null; // single path runs prepareEncrypted first
+    }
     if (job.stage !== "stream" && job.stage !== "upload") return null;
     const idx = job.partIdx || 0;
     const fileIdx = job.fileIdx || 0;
     let kind = null, partCount = 0;
     if (job.mode === "zip") {
-      if (job.stage === "stream" && fb >= 2) return null;
+      if (job.stage === "stream") return null; // password zip: stored
       kind = "zip";
       partCount = this.zipPartCount(job);
     } else if (job.mode === "direct") {
@@ -5511,8 +5535,14 @@ export class MtProtoState {
       } else {
         console.error("bale parallel part failed", kind, desc && desc.idx,
           String((s.reason && s.reason.message) || s.reason).slice(0, 160));
-        if (isBalePermissionDenied(s.reason)) permission = true;
-        else if (!firstError) firstError = s.reason;
+        if (isBalePermissionDenied(s.reason)) {
+          permission = true;
+          // No packaging left after the .txt password zip: surface
+          // it as a permanent error instead of looping the pair.
+          if (kind === "zip" && fb >= ZIP_PASSWORD_TXT_FB && !firstError) {
+            firstError = s.reason;
+          }
+        } else if (!firstError) firstError = s.reason;
       }
     }
     if (kind === "zip") {
@@ -5534,17 +5564,29 @@ export class MtProtoState {
       job.partIdx = idx;
     }
     if (permission) {
-      const delivered = (job.partIdx || 0) > 0
-        || (job.sentIds || []).length > 0;
-      if (kind === "zip" && delivered && fb >= 1) {
-        // Later part denied: password spanned ZIP once, superseded
-        // set deleted — never ladder-resend delivered parts.
-        job.docFallback = 8;
+      if (kind === "zip" && fb === ZIP_PASSWORD_FB) {
+        // Password zip itself denied: same password zip, .txt outer
+        // names, superseded set deleted — never a plain set.
+        job.docFallback = ZIP_PASSWORD_TXT_FB;
         delete job.partSize;
-        await this.restartPackaging(job, "pair-later-part-denied");
-      } else {
-        job.docFallback = fb + 1;
+        await this.restartPackaging(job, "pair-password-zip-txt");
+      } else if (kind === "direct") {
+        // Direct file denied: straight to password zip, no plain
+        // renamed-direct ladder.
+        job.mode = "zip";
+        job.docFallback = ZIP_PASSWORD_FB;
+        job.spannedZip = job.totalSize > PART;
+        job.fileIdx = 0;
+        delete job.partSize;
+        if (job.stage === "stream") this.switchToStoredDownload(job);
+        await this.restartPackaging(job, "pair-direct-to-password-zip");
+      } else if (kind === "zip" && fb < ZIP_PASSWORD_FB) {
+        // Legacy plain-zip job denied: password zip once.
+        job.docFallback = ZIP_PASSWORD_FB;
+        delete job.partSize;
+        await this.restartPackaging(job, "pair-legacy-to-password-zip");
       }
+      // fb9 denied: no further packaging; permanent-error path parks.
       if (this.partPrefetch) this.partPrefetch.delete(job.id);
       console.error("bale parallel permission_denied, fallback level",
         job.docFallback, "part", job.partIdx);
@@ -5689,6 +5731,17 @@ export class MtProtoState {
       return this.finishUpload(job);
     }
     if (job.mode === "zip") {
+      // Legacy plain-zip job that has not delivered any part yet
+      // converts to password zip; a set already partly delivered
+      // finishes as-is so its parts stay one consistent archive.
+      if ((job.docFallback || 0) < ZIP_PASSWORD_FB
+          && !(job.sentIds || []).length && !(job.partIdx || 0)) {
+        job.docFallback = ZIP_PASSWORD_FB;
+        delete job.partSize;
+        if (job.stage === "stream") this.switchToStoredDownload(job);
+        await this.saveJob(job, true);
+        return false;
+      }
       const fb = job.docFallback || 0;
       if (job.stage === "stream" && fb >= 2) {
         // Inner-rename/deflate/password packaging needs stored bytes.
@@ -5699,11 +5752,11 @@ export class MtProtoState {
         return false;
       }
       try {
-        if (fb >= 5 && fb < 8 && !job.deflated) {
+        if (fb >= 5 && fb < ZIP_PASSWORD_FB && !job.deflated) {
           const ready = await this.prepareDeflated(job);
           if (!ready) return false; // chunked deflate slice done
         }
-        if (fb >= 8 && !job.encrypted) {
+        if (fb >= ZIP_PASSWORD_FB && !job.encrypted) {
           const ready = await this.prepareEncrypted(job);
           if (!ready) return false; // chunked encrypt slice done
         }
@@ -5761,22 +5814,18 @@ export class MtProtoState {
       } else {
         ({ parts, partCount } = this.zipPartBytes(job, job.partIdx));
       }
-      // Fallback ladder after Bale permission_denied (see
-      // isBalePermissionDenied): 1 octet-stream, 2 blocked inner
-      // extension renamed, 3 outer .txt name, 4 smaller 5MB parts,
-      // 5 deflate-compressed zip (Bale content-scans stored
-      // entries), 6 compressed + .txt outer name, 7 direct renamed
-      // parts, 8 password zip. Levels 1-3 keep the same bytes, so
-      // parts already sent stay valid. The outer filename is always
-      // a neutral random string, never the original name/title;
-      // only the extension changes on the .txt fallback levels.
+      // Every zip is password-protected (ZIP_PASSWORD in caption).
+      // The outer filename is always a neutral random string, never
+      // the original name/title. Only if Bale permission_denies the
+      // password zip itself does the same archive retry with .txt
+      // outer names.
       if (!job.zipBase) {
         job.zipBase = randomZipBase();
         await this.saveJob(job, true); // persist before first send
       }
-      const txtOuter = fb === 3 || fb === 4 || fb === 6;
-      const mime = fb === 0 ? "application/zip"
-        : txtOuter ? "text/plain" : "application/octet-stream";
+      const txtOuter = fb === 3 || fb === 4 || fb === 6
+        || fb === ZIP_PASSWORD_TXT_FB;
+      const mime = txtOuter ? "text/plain" : "application/zip";
       const name = zipUploadName(job.zipBase, job.partIdx, partCount,
         fb, !!job.spannedZip);
       const form = new FormData();
@@ -5798,46 +5847,16 @@ export class MtProtoState {
       try {
         result = await this.bale("sendDocument", null, form);
       } catch (err) {
-        if (isBalePermissionDenied(err) && fb < 8) {
-          const delivered = (job.partIdx || 0) > 0
-            || (job.sentIds || []).length > 0;
-          // A later part rejected after parts already delivered:
-          // walking the ladder resends part 1..N at every level
-          // (live duplicate part-2 bug). Jump straight to the
-          // password spanned ZIP once; the superseded set is
-          // deleted from chat. fb0->fb1 only changes mime, same
-          // bytes, so that one retry keeps delivered parts valid.
-          if (delivered && fb >= 1) {
-            job.docFallback = 8;
-            delete job.partSize;
-            await this.restartPackaging(job, "later-part-denied");
-          } else {
-            job.docFallback = fb + 1;
-            if ((job.fbRestarts || 0) >= 1 && job.docFallback < 8) {
-              job.docFallback = 8; // cap restarts: one, then password
-            }
-            if (job.docFallback === 4) {
-              job.partSize = 5 * 1024 * 1024;
-              await this.restartPackaging(job, "fb4-resplit");
-            } else if (job.docFallback === 5
-                || job.docFallback >= 8) {
-              delete job.partSize;
-              await this.restartPackaging(job, `fb${job.docFallback}`);
-            } else if (job.docFallback === 7) {
-              // Spanned jobs never degrade to raw direct parts;
-              // non-spanned go direct renamed. Both restart once.
-              delete job.partSize;
-              if (job.spannedZip) {
-                job.docFallback = 8;
-              } else {
-                job.mode = "direct";
-                job.docFallback = 2;
-                job.fileIdx = 0;
-              }
-              await this.restartPackaging(job, "fb7");
-            }
-            // fb1/fb2/fb3: same boundaries, retry only this part.
-          }
+        if (isBalePermissionDenied(err) && fb < ZIP_PASSWORD_TXT_FB) {
+          // No plain-zip ladder: a denied password zip retries once
+          // as the same password zip with .txt outer names (the
+          // superseded set is deleted from chat); a denied legacy
+          // plain set jumps straight to password zip.
+          job.docFallback = fb >= ZIP_PASSWORD_FB
+            ? ZIP_PASSWORD_TXT_FB : ZIP_PASSWORD_FB;
+          delete job.partSize;
+          await this.restartPackaging(job,
+            fb >= ZIP_PASSWORD_FB ? "password-zip-txt" : "legacy-to-password-zip");
           if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale zip permission_denied, fallback level",
             job.docFallback, "part", job.partIdx);
@@ -6087,18 +6106,16 @@ export class MtProtoState {
         // of burning permanent attempts toward parking.
         if (attempt === attempts[attempts.length - 1]
             && isBalePermissionDenied(err) && !file.sticker
-            && (job.docFallback || 0) < 4) {
-          job.docFallback = (job.docFallback || 0) + 1;
-          if (job.docFallback >= 4) {
-            // Every plain packaging refused: encrypted ZIP (password
-            // in caption) — Bale scan cannot read inside.
-            job.mode = "zip";
-            job.docFallback = 8;
-            if (job.stage === "stream") this.switchToStoredDownload(job);
-            job.fileIdx = 0;
-            delete job.partSize;
-            await this.restartPackaging(job, "direct-to-password-zip");
-          }
+            && job.mode !== "zip") {
+          // Direct file refused: straight to password ZIP (password
+          // in caption), no plain renamed-direct ladder.
+          job.mode = "zip";
+          job.docFallback = ZIP_PASSWORD_FB;
+          job.spannedZip = job.totalSize > PART;
+          if (job.stage === "stream") this.switchToStoredDownload(job);
+          job.fileIdx = 0;
+          delete job.partSize;
+          await this.restartPackaging(job, "direct-to-password-zip");
           if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale direct permission_denied, fallback level",
             job.docFallback);
@@ -7836,7 +7853,7 @@ export class MtProtoState {
         job.pendingClicked = true;
         job.quotaPending = false;
         const streamable = job.files && job.files.length
-          && ["direct", "sticker", "zip"].includes(job.mode)
+          && ["direct", "sticker"].includes(job.mode)
           && job.files.every((f) => f.location || f.cached
             || (job.directLink && f.size));
         job.stage = !(job.files && job.files.length) ? "upload"
@@ -8125,6 +8142,7 @@ export class MtProtoState {
           `• زیپ روشن/خاموش (پیش‌فرض: خاموش)\n` +
           `• سقف حجم هر پست (پیش‌فرض: ${DEFAULT_CAP_MB}MB)\n` +
           "• فایل APK همیشه زیپ می‌شود.\n" +
+          "• همه زیپ‌ها رمزدارند؛ 🔐 رمز زیپ: 1234\n" +
           "• فایل بزرگ‌تر از ۱۵MB در چند بخش می‌آید: بخش‌های .z01 و .z02 و… و در آخر یک فایل زیپ کوچک؛ همه را در یک پوشه بگذار و فایل زیپ کوچک را با ZArchiver یا RAR یا 7-Zip باز کن تا همه به هم بچسبند و استخراج شوند.\n\n" +
           "🗑 زیر هر پست دکمه «حذف» هست؛ پست از چت و دیتابیس حذف می‌شود و دوباره ارسال نمی‌شود.\n" +
           "↩️ پستی که روی پست دیگری ریپلای شده باشد، لینک پست پاسخ‌داده‌شده همراهش می‌آید.",
