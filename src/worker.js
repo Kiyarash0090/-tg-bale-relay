@@ -179,7 +179,17 @@ const QUOTA_RESCUE_SMALL_BYTES = 5 * 1024 * 1024; // >90%: only <=5MB media now
 const FANOUT_BATCH = 10; // copyMessages ids per request (parts/album)
 const FANOUT_PARALLEL = 3; // recipients copied concurrently
 const SWEEP_PARALLEL = 6; // one wave per sweep batch (~6 locked/10), flood-guarded
-const MONITOR_CONN_MAX_AGE_MS = 90_000; // reopen before idle transport dies
+// DO duration is billed for wall-clock time while the object is awake
+// OR idle-but-unable-to-hibernate. An OPEN OUTBOUND WebSocket blocks
+// hibernation, so a monitor connection held between 10s checks bills
+// 0.125 GB-s every second around the clock (~10,800 GB-s/day, 83% of
+// the free cap) even though each check runs <1s. Measured live:
+// 2,110 GB-s in ~4.5h = continuous awake. Therefore the monitor
+// connection is closed at the end of every tick and reopened on the
+// next check; the ~0.3-0.5s reconnect inside the tick is far cheaper
+// than billing the 9 idle seconds between checks. Same for the
+// download pool when the next wake is not imminent.
+const MONITOR_CONN_MAX_AGE_MS = 90_000; // within-tick reuse safety age
 const BALE_POLL_SLOW_MS = 300_000; // webhook healthy: poll every 5 min
 const BALE_POLL_FAST_WINDOW_MS = 600_000; // poll found updates: stay fast 10m
 const SETTINGS_FLUSH_MS = 90_000;
@@ -717,6 +727,7 @@ export class MtProtoState {
     this.jobsMem = null; this.jobsLoadPromise = null;
     this.kvMem = new Map(); // pending-diff/history + bale-down-until
     this.monitorConn = null; this.monitorConnAt = 0;
+    this.awakeActive = 0; this.awakeSince = 0; // union wall-time tracker
     this.lastBaleWebhookAt = 0; this.balePollFastUntil = 0;
     this.quotaBaselinePending = true; this.channelsPersistAt = 0;
     this.sql = ctx.storage.sql;
@@ -761,6 +772,31 @@ export class MtProtoState {
   bumpMetric(key, n = 1) {
     this.bumpWrites(0); // ensure today's quotaMem exists
     if (key in this.quotaMem.metrics) this.quotaMem.metrics[key] += n;
+  }
+  // Internal duration estimate = UNION of invocation wall time.
+  // Previously alarm/fetch each added their own elapsed time in a
+  // finally AFTER the tick's quota persist, so (a) overlapping
+  // invocations double-counted, (b) the delta sat unpersisted and
+  // was lost on every deploy/eviction, and (c) idle-awake time held
+  // by the open monitor WebSocket was never counted at all -- hence
+  // 301 GB-s internal vs 2,110 exact. Now: enter/exit refcounting,
+  // snapshot into metrics before every persist/status, and the open
+  // socket that caused idle billing is closed each tick (above).
+  awakeEnter() {
+    if (!this.awakeActive) this.awakeSince = Date.now();
+    this.awakeActive++;
+  }
+  snapshotAwake() {
+    if (!this.awakeSince) return;
+    const now = Date.now();
+    if (now > this.awakeSince) {
+      this.bumpMetric("durationMs", now - this.awakeSince);
+    }
+    this.awakeSince = this.awakeActive ? now : 0;
+  }
+  awakeExit() {
+    this.awakeActive = Math.max(0, this.awakeActive - 1);
+    if (!this.awakeActive) this.snapshotAwake();
   }
   drainLogEvents() {
     if (pendingLogEvents) {
@@ -817,13 +853,19 @@ export class MtProtoState {
     return this.quotaLocked(() => this.loadQuotaCounterLocked());
   }
   async persistQuotaCounterLocked(force = false) {
+    this.snapshotAwake();
     this.drainLogEvents();
     const q = await this.loadQuotaCounterLocked();
     const dirty = q.count - q.persisted;
     const metricsDirty = Object.keys(q.metrics).some(
       (k) => q.metrics[k] > (q.metricsPersisted[k] || 0));
-    if (dirty <= 0 && !(force && metricsDirty)) return q;
-    if (!force && dirty < QUOTA_PERSIST_EVERY_WRITES
+    // Metrics (esp. durationMs) flush on the same 5-min cadence even
+    // when no rows were written, so a deploy/eviction loses at most
+    // ~5 min of duration instead of everything since the last write.
+    const metricsDue = metricsDirty
+      && Date.now() - q.persistAt >= QUOTA_PERSIST_INTERVAL_MS;
+    if (dirty <= 0 && !force && !metricsDue) return q;
+    if (!force && !metricsDue && dirty < QUOTA_PERSIST_EVERY_WRITES
         && Date.now() - q.persistAt < QUOTA_PERSIST_INTERVAL_MS) return q;
     // Re-read before writing: if storage already holds a higher
     // count (stale in-memory state), adopt it and never regress it.
@@ -835,12 +877,12 @@ export class MtProtoState {
       q.warned90 = q.warned90 || !!stored.warned90;
       q.metrics = maxMetrics(q.metrics, stored.metrics);
       q.metricsPersisted = maxMetrics(q.metricsPersisted, stored.metrics);
-      if (q.count <= q.persisted && !force) {
+      if (q.count <= q.persisted && !force && !metricsDue) {
         q.count = q.persisted;
         q.persistAt = Date.now();
         return q;
       }
-      if (q.count <= q.persisted && force
+      if (q.count <= q.persisted && (force || metricsDue)
           && !Object.keys(q.metrics).some(
             (k) => q.metrics[k] > (q.metricsPersisted[k] || 0))) {
         q.count = q.persisted;
@@ -1261,9 +1303,9 @@ export class MtProtoState {
     }
     return settings;
   }
-  // Persistent monitor connection reused across 10s checks: opening
-  // a fresh WebSocket+init per check was pure duration. Reopen when
-  // closed/failed or older than the idle-transport safety age.
+  // Monitor connection shared by all lanes WITHIN one tick, then
+  // closed at tick end (open outbound socket blocks hibernation and
+  // bills idle duration; see MONITOR_CONN_MAX_AGE_MS note).
   async openMonitorConnection() {
     const cur = this.monitorConn;
     if (cur && !cur.closed
@@ -3883,7 +3925,7 @@ export class MtProtoState {
       if (/transport|timeout|closed/i.test(text)) this.dropMonitorConnection(conn);
       return true;
     } finally {
-      // Persistent monitor connection: keep for the next check.
+      // Monitor connection closed at tick end (duration billing).
     }
   }
 
@@ -3987,7 +4029,7 @@ export class MtProtoState {
         this.dropMonitorConnection(conn);
       }
     }
-    // Persistent monitor connection stays open for the next check.
+    // Monitor connection closed at tick end (duration billing).
     next.rpcMs = Math.round(performance.now() - started);
     const current = await this.mt();
     const merged = { ...current, ...next };
@@ -4062,8 +4104,13 @@ export class MtProtoState {
         }
       }
     }
-    // Rotating safety sweep (unchanged cadence), skipping channels
-    // the fast path just fetched this check.
+    // Rotating safety sweep, skipping channels the fast path just
+    // fetched. getDialogs above already detects new top posts every
+    // check, so the sweep is only a safety net (channels off the
+    // first dialogs page, album stragglers): run it every 3rd check
+    // instead of every check. Full cycle ~4.5 min instead of ~90s;
+    // normal/album detection latency is unchanged (getDialogs path).
+    if ((next.checks || 0) % 3 !== 0) return;
     const idleMs = Date.now() - Math.max(this.lastActivityAt || 0,
       next.lastActivityAt || 0);
     let batchSize = sweepBatchSize(locked.length, idleMs,
@@ -4178,7 +4225,7 @@ export class MtProtoState {
         }
       }
     } finally {
-      // Persistent monitor connection: never close here.
+      // Monitor connection closed at tick end, not here.
       if (changed) {
         const fresh = await this.channels();
         const ptsById = new Map(batch.map((c) => [String(c.id), c.pts]));
@@ -7422,6 +7469,7 @@ export class MtProtoState {
         monitorStep = () => this.historyRecoveryStep().catch((err) =>
           console.error("history recovery failed", String(err && err.message || err)));
       }
+      this.lastTickRanJob = !!readyJob;
       const jobStep = async () => {
         if (readyJob) { await this.processJobStep(readyJob); return; }
         if (await this.processFanoutMem().catch((err) => {
@@ -7448,6 +7496,13 @@ export class MtProtoState {
     } catch (err) {
       console.error("tick failed", String((err && err.message) || err));
     } finally {
+      // Close the monitor WebSocket before going idle: an open
+      // outbound socket blocks DO hibernation and bills duration
+      // for every idle second until the next check. All monitor-conn
+      // users (monitor/sweep/saved/read-marks/resync) run inside this
+      // tick, so closing here cannot cut an in-flight RPC. The next
+      // check reopens it (~0.3-0.5s inside that tick).
+      if (this.monitorConn) this.dropMonitorConnection(this.monitorConn);
       await this.persistQuotaCounter().catch(() => {});
       await this.flushBatchedState().catch(() => {});
       // The alarm chain must self-heal: always reschedule, even if the
@@ -7484,7 +7539,13 @@ export class MtProtoState {
           let jobDelay = Infinity;
           if (after.length) {
             const soonest = Math.min(...after.map((j) => j.readyAt || 0));
-            jobDelay = Math.max(JOB_ALARM_MS, soonest - now);
+            // 100ms re-wake only when a job actually ran this tick
+            // (burst continuation). A ready-but-blocked job (Bale
+            // outage, quota rescue, per-channel order) must not spin
+            // the alarm every 100ms billing duration; 2s is plenty,
+            // and the 10s monitor wake bounds it anyway.
+            jobDelay = Math.max(
+              this.lastTickRanJob ? JOB_ALARM_MS : 2_000, soonest - now);
           }
           const readTimes = Object.values(readPending).map((v) => v.readyAt || 0);
           const readDelay = readTimes.length
@@ -7513,6 +7574,12 @@ export class MtProtoState {
             savedDelay, fanoutDelay, albumDelay,
             active ? 10_000 : MONITOR_SLOW_MS);
         }
+        // Download-pool sockets also block hibernation. During an
+        // active transfer ticks run back-to-back (delay ~100ms) and
+        // the pool stays warm; once the next wake is >15s away the
+        // transfer is done/paused, so close the pool instead of
+        // billing idle seconds. Reopen cost is one parallel setup.
+        if (delay > 15_000) this.closeDownloadPool();
         await this.alarmAt(now + delay);
       } catch (err) {
         console.error("alarm reschedule failed", String((err && err.message) || err));
@@ -7524,9 +7591,9 @@ export class MtProtoState {
   async alarm() {
     this.nextAlarmAt = 0;
     this.bumpMetric("doRequests"); this.bumpMetric("doAlarms");
-    const t0 = Date.now();
+    this.awakeEnter();
     try { await this.tick(); }
-    finally { this.bumpMetric("durationMs", Date.now() - t0); }
+    finally { this.awakeExit(); }
   }
 
   // ---------- Bale settings UI (admin only) ----------
@@ -8908,9 +8975,9 @@ export class MtProtoState {
     if (request.headers.get("x-worker-req")) {
       this.bumpMetric("workerRequests");
     }
-    const t0 = Date.now();
+    this.awakeEnter();
     try { return await this.fetchInner(request); }
-    finally { this.bumpMetric("durationMs", Date.now() - t0); }
+    finally { this.awakeExit(); }
   }
   async fetchInner(request) {
     const url = new URL(request.url);
