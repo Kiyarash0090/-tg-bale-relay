@@ -188,7 +188,7 @@ export function isLegacyPackagingJob(job) {
   const fb = job.docFallback || 0;
   return (fb > 0 && fb < ZIP_PASSWORD_FB)
     || (job.mode === "zip" && fb < ZIP_PASSWORD_FB)
-    || (job.mode === "zip" && job.stage === "stream")
+    || (job.mode === "zip" && job.stage === "stream" && !job.zipStream)
     || !!job.resumePartIdx || !!job.partSize || !!job.deflated;
 }
 const PAGE = 8;
@@ -7082,7 +7082,9 @@ export class MtProtoState {
     const flushBuf = () => {
       if (!buf.length) return;
       this.storeDownloadPieces(job, job.fileIdx, file.downloaded, buf);
-      file.crc = crcUpdatePieces(file.crc || 0, buf);
+      if (!this.encActive(job)) {
+        file.crc = crcUpdatePieces(file.crc || 0, buf);
+      }
       file.downloaded += bufBytes;
       buf = []; bufBytes = 0;
     };
