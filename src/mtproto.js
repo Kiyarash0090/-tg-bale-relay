@@ -349,7 +349,9 @@ class Transport {
     }
   }
   fail(error) {
+    const wasClosed = this.closed;
     this.closed = true;
+    if (!wasClosed && this.onClose) { try { this.onClose(); } catch {} }
     for (const w of this.waiters.splice(0)) {
       clearTimeout(w.timer);
       w.reject(error || new Error("transport closed"));
@@ -357,7 +359,6 @@ class Transport {
   }
   close() {
     if (this.closed) return;
-    this.closed = true;
     try { this.socket.close(1000, "done"); } catch { /* already gone */ }
     this.fail();
   }
@@ -559,6 +560,8 @@ export class MtConnection {
     const conn = new MtConnection(auth, options.serverSalt, options.apiId);
     conn.authKeyId = (await digest("SHA-1", conn.authKey)).slice(-8);
     await conn.transport.connect(DC_HOSTS[conn.dcId], options.timeoutMs || 15000);
+    if (options.onSocketOpen) options.onSocketOpen();
+    if (options.onSocketClose) conn.transport.onClose = options.onSocketClose;
     conn.reader = conn.readLoop();
     return conn;
   }

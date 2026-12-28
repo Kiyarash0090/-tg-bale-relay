@@ -727,7 +727,7 @@ export class MtProtoState {
     this.jobsMem = null; this.jobsLoadPromise = null;
     this.kvMem = new Map(); // pending-diff/history + bale-down-until
     this.monitorConn = null; this.monitorConnAt = 0;
-    this.awakeActive = 0; this.awakeSince = 0; // union wall-time tracker
+    this.awakeActive = 0; this.socketOpen = 0; this.awakeSince = 0; // union wall-time tracker
     this.lastBaleWebhookAt = 0; this.balePollFastUntil = 0;
     this.quotaBaselinePending = true; this.channelsPersistAt = 0;
     this.sql = ctx.storage.sql;
@@ -782,9 +782,18 @@ export class MtProtoState {
   // 301 GB-s internal vs 2,110 exact. Now: enter/exit refcounting,
   // snapshot into metrics before every persist/status, and the open
   // socket that caused idle billing is closed each tick (above).
+  awakeNowActive() { return this.awakeActive > 0 || this.socketOpen > 0; }
   awakeEnter() {
-    if (!this.awakeActive) this.awakeSince = Date.now();
+    if (!this.awakeNowActive()) this.awakeSince = Date.now();
     this.awakeActive++;
+  }
+  socketOpened() {
+    if (!this.awakeNowActive()) this.awakeSince = Date.now();
+    this.socketOpen++;
+  }
+  socketClosed() {
+    this.socketOpen = Math.max(0, this.socketOpen - 1);
+    if (!this.awakeNowActive()) this.snapshotAwake();
   }
   snapshotAwake() {
     if (!this.awakeSince) return;
@@ -792,11 +801,11 @@ export class MtProtoState {
     if (now > this.awakeSince) {
       this.bumpMetric("durationMs", now - this.awakeSince);
     }
-    this.awakeSince = this.awakeActive ? now : 0;
+    this.awakeSince = this.awakeNowActive() ? now : 0;
   }
   awakeExit() {
     this.awakeActive = Math.max(0, this.awakeActive - 1);
-    if (!this.awakeActive) this.snapshotAwake();
+    if (!this.awakeNowActive()) this.snapshotAwake();
   }
   drainLogEvents() {
     if (pendingLogEvents) {
@@ -1317,6 +1326,8 @@ export class MtProtoState {
     const conn = await MtConnection.open(null, {
       auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId,
       timeoutMs: 25_000,
+      onSocketOpen: () => this.socketOpened(),
+      onSocketClose: () => this.socketClosed(),
     });
     this.monitorConn = conn;
     this.monitorConnAt = Date.now();
@@ -3319,6 +3330,8 @@ export class MtProtoState {
       const conns = await Promise.all(Array.from({ length: size }, () =>
         MtConnection.open(null, {
           auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
+          onSocketOpen: () => this.socketOpened(),
+          onSocketClose: () => this.socketClosed(),
         })));
       this.dlPool = { dcId: target, conns, persist: r.persist };
       return this.dlPool;
@@ -3329,6 +3342,8 @@ export class MtProtoState {
       pool.persist = r.persist;
       pool.conns.push(await MtConnection.open(null, {
         auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
+        onSocketOpen: () => this.socketOpened(),
+        onSocketClose: () => this.socketClosed(),
       }));
     }
     for (let i = 0; i < pool.conns.length; i++) {
@@ -3337,6 +3352,8 @@ export class MtProtoState {
         pool.persist = r.persist;
         pool.conns[i] = await MtConnection.open(null, {
           auth: r.auth, serverSalt: r.serverSalt, apiId: r.apiId, timeoutMs: 25_000,
+          onSocketOpen: () => this.socketOpened(),
+          onSocketClose: () => this.socketClosed(),
         });
       }
     }
@@ -3349,6 +3366,22 @@ export class MtProtoState {
     const alive = pool.conns.find((c) => !c.closed) || pool.conns[0];
     if (alive && pool.persist) pool.persist(alive.serverSalt).catch(() => {});
     for (const c of pool.conns) c.close();
+  }
+  // An open download socket blocks DO hibernation and bills idle
+  // duration every second, even though the next monitor wake is
+  // only 10s away. Keep the pool ONLY while a download/stream job
+  // is actively running or ready to run immediately, or a part
+  // prefetch / fan-out album download is in flight; otherwise
+  // close it at tick end. Reopen is one parallel setup (~0.3-0.5s)
+  // at the next transfer, inside that tick.
+  closeDownloadPoolIfIdle(jobs = [], now = Date.now()) {
+    if (!this.dlPool) return;
+    if (this.processingJobs && this.processingJobs.size) return;
+    if (this.partPrefetch && this.partPrefetch.size) return;
+    const ready = (jobs || []).some((j) => j
+      && (j.stage === "download" || j.stage === "stream")
+      && (j.readyAt || 0) <= now + 1000);
+    if (!ready) this.closeDownloadPool();
   }
 
   // ---------- queue ----------
@@ -4067,7 +4100,7 @@ export class MtProtoState {
     if (Date.now() >= (this.dialogsFloodUntil || 0)
         && (this.quotaRescueLevelMem || 0) < 2) {
       try {
-        const res = await conn.call(encodeGetDialogs({ limit: 100 }),
+        const res = await conn.call(encodeGetDialogs({ limit: 20 }),
           { decode: parseDialogsPage, timeoutMs: 25_000 });
         const byId = new Map(locked.map((c) => [String(c.id), c]));
         const changed = [];
@@ -4144,7 +4177,7 @@ export class MtProtoState {
             // pts=1 yields channelDifferenceTooLong with dialog pts +
             // recent messages, which initializes a never-synced channel.
             const diff = await conn.call(
-              encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts || 1, 100),
+              encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts || 1, 20),
               { decode: parseChannelDifference, timeoutMs: 25_000 });
             return { ch, diff };
           } catch (err) { return { ch, err }; }
@@ -4170,7 +4203,7 @@ export class MtProtoState {
             (a, m) => Math.min(a, m.id), Infinity);
           const oldestDate = (diff.messages || []).reduce(
             (a, m) => Math.min(a, m.date || Infinity), Infinity);
-          const mayHaveMore = (diff.messages || []).length >= 100
+          const mayHaveMore = (diff.messages || []).length >= 20
             && oldest > stopAfterId
             && (!sinceTs || oldestDate >= sinceTs);
           if (!mayHaveMore) {
@@ -4207,9 +4240,9 @@ export class MtProtoState {
           // pages per sweep; pts only advances past enqueued batches,
           // so a later sweep resumes exactly where this one stopped).
           let guard = 0;
-          while (diff.kind === "difference" && diff.final === false && guard++ < 10) {
+          while (diff.kind === "difference" && diff.final === false && guard++ < 25) {
             const more = await conn.call(
-              encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts, 100),
+              encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts, 20),
               { decode: parseChannelDifference, timeoutMs: 25_000 }).catch(() => null);
             if (!more) break;
             if (more.messages && more.messages.length) {
@@ -4391,7 +4424,7 @@ export class MtProtoState {
         job.spannedZip = true;
         job.mode = "zip";
       }
-      if (job.mode === "zip") job.docFallback = ZIP_PASSWORD_FB;
+      if (job.mode === "zip") { job.docFallback = ZIP_PASSWORD_FB; job.encDownload = true; }
       job.partCountEstimate = job.spannedZip
         ? this.zipSegments(job, { spanned: true }).dataDisks
         : Math.max(1, Math.ceil(size / PART));
@@ -4509,7 +4542,9 @@ export class MtProtoState {
       job.mode = "zip";
     }
     // Every zip is password-protected from the first attempt.
-    if (job.mode === "zip") job.docFallback = ZIP_PASSWORD_FB;
+    // Encrypt DURING download: only encrypted rows are stored, no
+    // raw copy + second encrypt pass (see initEncFile).
+    if (job.mode === "zip") { job.docFallback = ZIP_PASSWORD_FB; job.encDownload = true; }
     // Multi-part files ask the owner first (channel/saved/group
     // monitored posts only; manual/direct links are user-initiated).
     job.partCountEstimate = job.isAlbum
@@ -4842,6 +4877,7 @@ export class MtProtoState {
       if (!byDc.has(dc)) byDc.set(dc, []);
       byDc.get(dc).push(item);
     }
+    for (const { i } of pending) await this.initEncFile(job, i);
     for (const [dc, items] of byDc) {
       const pool = await this.downloadPool(dc || null,
         Math.min(4, items.length));
@@ -4849,7 +4885,8 @@ export class MtProtoState {
         const conn = pool.conns[slot % pool.conns.length];
         if (f.cached && !f.downloaded) {
           const data = unb64(f.cached);
-          this.storeChunk(job, i, 0, data);
+          if (this.encActive(job)) this.storeDownloadPieces(job, i, 0, [data]);
+          else this.storeChunk(job, i, 0, data);
           f.crc = crcUpdate(0, data);
           f.downloaded = data.length; f.size = data.length;
           f.done = true; delete f.cached;
@@ -4870,7 +4907,7 @@ export class MtProtoState {
           offset += pieces[pieces.length - 1].length;
           if (data.length < limit) break;
         }
-        this.storeChunkPieces(job, i, 0, pieces);
+        this.storeDownloadPieces(job, i, 0, pieces);
         f.crc = crcUpdatePieces(0, pieces);
         f.downloaded = offset; f.size = offset; f.done = true;
       });
@@ -4886,6 +4923,10 @@ export class MtProtoState {
     await this.saveJob(job, true);
   }
   async downloadStep(job) {
+    if (job.mode === "zip" && !job.encDownload && !job.encrypted
+        && (job.files || []).every((f) => !f.downloaded)) {
+      job.encDownload = true; job.docFallback = ZIP_PASSWORD_FB;
+    }
     if (!job.baleCache && !job.directLink
         && (job.mode === "direct" || job.mode === "sticker")) {
       const hits = await this.baleCacheLookup(job.files || []);
@@ -4915,7 +4956,8 @@ export class MtProtoState {
       const file = job.files[dlBufFileIdx];
       let off = file.downloaded;
       // Row-granular store + CRC over pieces: no joined copy.
-      this.storeChunkPieces(job, dlBufFileIdx, off, dlBuf);
+      // Zip jobs encrypt here, during download (encrypted rows only).
+      this.storeDownloadPieces(job, dlBufFileIdx, off, dlBuf);
       file.crc = crcUpdatePieces(file.crc || 0, dlBuf);
       off += dlBufBytes;
       file.downloaded = off;
@@ -4938,27 +4980,39 @@ export class MtProtoState {
         return;
       } else if (file.cached && !file.downloaded) {
         const data = unb64(file.cached);
-        this.storeChunk(job, job.fileIdx, 0, data);
+        await this.initEncFile(job, job.fileIdx);
+        if (this.encActive(job)) {
+          this.storeDownloadPieces(job, job.fileIdx, 0, [data]);
+        } else this.storeChunk(job, job.fileIdx, 0, data);
         file.crc = crcUpdate(0, data);
         file.downloaded = data.length;
         file.size = data.length;
         file.done = true;
         delete file.cached;
       } else {
+        await this.initEncFile(job, job.fileIdx);
         // Build the next batch of chunk specs. Precise getFile: limit
         // must divide offset (and be a multiple of 1024), else rpc 400
         // LIMIT_INVALID; shrink the first chunk until it divides.
         if (!dlBufBytes && file.downloaded % 1024 !== 0 && !file.done) {
-          // Resume offset must be 1024-aligned for getFile; step back
-          // to the boundary and recompute CRC over stored bytes.
-          const aligned = Math.floor(file.downloaded / 1024) * 1024;
-          let crc = 0;
-          for (let p = 0; p < aligned; p += 4 * 1024 * 1024) {
-            crc = crcUpdate(crc, this.readRange(job, job.fileIdx, p,
-              Math.min(aligned, p + 4 * 1024 * 1024)));
+          if (this.encActive(job)) {
+            // Stored bytes are encrypted: CRC cannot be recomputed
+            // from them. Restart this file's download cleanly.
+            file.downloaded = 0; file.crc = 0;
+            delete file.encKeys; delete file.encStarted;
+            await this.initEncFile(job, job.fileIdx);
+          } else {
+            // Resume offset must be 1024-aligned for getFile; step
+            // back to the boundary and recompute CRC over raw bytes.
+            const aligned = Math.floor(file.downloaded / 1024) * 1024;
+            let crc = 0;
+            for (let p = 0; p < aligned; p += 4 * 1024 * 1024) {
+              crc = crcUpdate(crc, this.readRange(job, job.fileIdx, p,
+                Math.min(aligned, p + 4 * 1024 * 1024)));
+            }
+            file.downloaded = aligned; file.crc = crc;
+            await this.saveJob(job, true);
           }
-          file.downloaded = aligned; file.crc = crc;
-          await this.saveJob(job, true);
         }
         const specs = [];
         let offset = file.downloaded + dlBufBytes;
@@ -5087,10 +5141,80 @@ export class MtProtoState {
     for (let i = 0; i < data.length; i++) out[12 + i] = encByte(data[i]);
     return out;
   }
+  // Encrypt-during-download: the 12-byte ZipCrypto header is
+  // written first with check byte = high byte of the DOS mod time
+  // (0), which is valid because these entries carry a data
+  // descriptor (flag bit 3): extractors then check that byte
+  // against the mod time, not the final CRC, so encryption can
+  // start before the CRC is known. Only encrypted rows (200+i)
+  // are stored; raw bytes never touch the DB. Keys persist on the
+  // file at every flush, so a crash redoes at most the buffered
+  // bytes and re-encrypts them identically (same header/keys).
+  encActive(job) {
+    return !!(job && job.encDownload && job.mode === "zip"
+      && (job.docFallback || 0) >= ZIP_PASSWORD_FB);
+  }
+  async initEncFile(job, i) {
+    const file = job.files[i];
+    if (!this.encActive(job) || file.encStarted) return;
+    job.rawRowSize = ROW_NEW;
+    const { keys, step } = this.zipCryptoKeys(ZIP_PASSWORD);
+    const header = new Uint8Array(12);
+    crypto.getRandomValues(header.subarray(0, 11));
+    header[11] = 0; // high byte of DOS mod time 0 (descriptor entry)
+    const headEnc = new Uint8Array(12);
+    for (let j = 0; j < 12; j++) {
+      const t = (keys[2] | 2) >>> 0;
+      const k = ((Math.imul(t, t ^ 1) >>> 8) & 0xff);
+      headEnc[j] = header[j] ^ k;
+      step(header[j]);
+    }
+    this.storeRawChunk(job, 200 + i, 0, headEnc, job.rawRowSize);
+    file.encKeys = [...keys];
+    file.encStarted = true;
+    await this.saveJob(job, true);
+  }
+  encryptPieces(job, i, pieces) {
+    const file = job.files[i];
+    const keys = file.encKeys;
+    const step = (c) => {
+      keys[0] = (CRC_TABLE[(keys[0] ^ c) & 0xff] ^ (keys[0] >>> 8)) >>> 0;
+      keys[1] = (keys[1] + (keys[0] & 0xff)) >>> 0;
+      keys[1] = (Math.imul(keys[1], 134775813) + 1) >>> 0;
+      keys[2] = (CRC_TABLE[(keys[2] ^ (keys[1] >>> 24)) & 0xff]
+        ^ (keys[2] >>> 8)) >>> 0;
+    };
+    return pieces.map((data) => {
+      const enc = new Uint8Array(data.length);
+      for (let j = 0; j < data.length; j++) {
+        const t = (keys[2] | 2) >>> 0;
+        const k = ((Math.imul(t, t ^ 1) >>> 8) & 0xff);
+        enc[j] = data[j] ^ k;
+        step(data[j]);
+      }
+      return enc;
+    });
+  }
+  storeDownloadPieces(job, i, offset, pieces) {
+    if (this.encActive(job)) {
+      const file = job.files[i];
+      const enc = this.encryptPieces(job, i, pieces);
+      this.storeChunkPieces(job, 200 + i, 12 + offset, enc,
+        { rowSize: ROW_NEW, fileSize: file.size ? file.size + 12 : Infinity });
+    } else {
+      this.storeChunkPieces(job, i, offset, pieces);
+    }
+  }
   // Chunked password-zip encryption: ZipCrypto state (keys+offset)
   // persists in the job, each call encrypts <=8MB / <=7s.
   async prepareEncrypted(job) {
     if (job.encrypted) return true;
+    if (this.encActive(job)
+        && (job.files || []).every((f) => f.done && f.encStarted)) {
+      job.encrypted = true;
+      await this.saveJob(job);
+      return true;
+    }
     job.rawRowSize = ROW_NEW;
     const deadline = Date.now() + 7_000;
     let st = job.encryptState || { i: 0, keys: null, offset: 0, outOff: 0 };
@@ -5186,7 +5310,7 @@ export class MtProtoState {
         && job.deflated[i] !== undefined;
       const encrypted = (job.docFallback || 0) >= ZIP_PASSWORD_FB;
       entries.push({
-        flags: (encrypted ? 0x0801 : 0x0800) | (opts.descriptor ? 0x0008 : 0),
+        flags: (encrypted ? 0x0801 : 0x0800) | ((opts.descriptor || (encrypted && job.encDownload)) ? 0x0008 : 0),
         // Blocked inner extension renamed (.apk -> .bin, same length)
         // so Bale's scan of the central directory cannot reject it.
         name: (job.docFallback || 0) >= 2
@@ -5232,7 +5356,7 @@ export class MtProtoState {
       // Streaming stored ZIP: CRC/sizes are not known before the
       // download, so local header carries zeros + flag bit 3 and a
       // data descriptor after the entry data carries the real values.
-      const descriptor = !!(opts.descriptor && !e.inline);
+      const descriptor = !!((opts.descriptor || (job.encDownload && (job.docFallback || 0) >= ZIP_PASSWORD_FB)) && !e.inline);
       local.setUint32(14, descriptor ? 0 : e.crc, true);
       local.setUint32(18, descriptor ? 0 : e.size, true);
       local.setUint32(22, descriptor ? 0 : (e.uncompSize || e.size), true);
@@ -5281,7 +5405,7 @@ export class MtProtoState {
       cd.setUint16(28, nameBytes.length, true);
       cd.setUint16(34, e.diskStart || 0, true);
       cd.setUint32(42, e.localOffsetDisk ?? e.localOffset, true);
-      if (opts.descriptor && !e.inline) {
+      if ((opts.descriptor || (job.encDownload && (job.docFallback || 0) >= ZIP_PASSWORD_FB)) && !e.inline) {
         // Central CRC is only final after the last data part is
         // downloaded; materialize these bytes at part-build time.
         segments.push({ start: coff, centralEntry: e, nameBytes,
@@ -5488,8 +5612,11 @@ export class MtProtoState {
       delete job.partSentCursor;
     }
     delete job.partSize;
+    delete job.encrypted; delete job.encryptState;
+    if (job.mode === "zip") job.encDownload = true;
     for (const f of job.files || []) {
       f.downloaded = 0; f.done = false; f.crc = 0; delete f.crcUpTo;
+      delete f.encKeys; delete f.encStarted;
     }
     if (this.streamCrcCommit) this.streamCrcCommit.delete(job.id);
     this.closeDownloadPool();
@@ -5531,7 +5658,16 @@ export class MtProtoState {
       const to = Math.min(end, segEnd);
       if (from >= to) continue;
       if (seg.data) parts.push(seg.data.subarray(from - seg.start, to - seg.start));
-      else if (seg.rawFileIdx !== null && seg.rawFileIdx !== undefined) {
+      else if (seg.centralEntry) {
+        const bytes = this.centralBytes(seg.centralEntry, seg.nameBytes,
+          job.files[seg.centralEntry.fileIdx].crc || 0);
+        parts.push(bytes.subarray(from - seg.start, to - seg.start));
+      } else if (seg.descriptorFileIdx !== undefined) {
+        const desc = this.descriptorBytes(
+          job.files[seg.descriptorFileIdx].crc || 0,
+          seg.compSize, seg.uncompSize);
+        parts.push(desc.subarray(from - seg.start, to - seg.start));
+      } else if (seg.rawFileIdx !== null && seg.rawFileIdx !== undefined) {
         parts.push(this.readRangeRaw(job, seg.rawFileIdx,
           from - seg.start, to - seg.start,
           job.rawRowSize || 1024 * 1024));
@@ -7112,6 +7248,7 @@ export class MtProtoState {
     }
   }
   async downloadDirectStep(job, file, deadline) {
+    await this.initEncFile(job, job.fileIdx);
     const want = Math.min(
       (file.size || job.directMeta?.sizeBytes || 0) - file.downloaded,
       8 * 1024 * 1024);
@@ -7130,7 +7267,7 @@ export class MtProtoState {
     let buf = [], bufBytes = 0;
     const flushBuf = () => {
       if (!buf.length) return;
-      this.storeChunkPieces(job, job.fileIdx, file.downloaded, buf);
+      this.storeDownloadPieces(job, job.fileIdx, file.downloaded, buf);
       file.crc = crcUpdatePieces(file.crc || 0, buf);
       file.downloaded += bufBytes;
       buf = []; bufBytes = 0;
@@ -7574,12 +7711,13 @@ export class MtProtoState {
             savedDelay, fanoutDelay, albumDelay,
             active ? 10_000 : MONITOR_SLOW_MS);
         }
-        // Download-pool sockets also block hibernation. During an
-        // active transfer ticks run back-to-back (delay ~100ms) and
-        // the pool stays warm; once the next wake is >15s away the
-        // transfer is done/paused, so close the pool instead of
-        // billing idle seconds. Reopen cost is one parallel setup.
-        if (delay > 15_000) this.closeDownloadPool();
+        // Download-pool sockets also block hibernation: with the
+        // 10s monitor wake the old >15s rule never fired, so a pool
+        // left over from a finished transfer billed idle duration
+        // indefinitely. Close it unless a download/stream job is
+        // ready to run immediately (prefetch/fan-out in flight is
+        // guarded inside the helper).
+        this.closeDownloadPoolIfIdle(after, now);
         await this.alarmAt(now + delay);
       } catch (err) {
         console.error("alarm reschedule failed", String((err && err.message) || err));
