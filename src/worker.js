@@ -195,7 +195,7 @@ const BALE_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000];
 const BALE_PERMANENT_MAX_ATTEMPTS = 3;
 const QUOTA_RESCUE_LARGE_BYTES = 19_000_000; // >70%: defer above Bale cap size
 const QUOTA_RESCUE_SMALL_BYTES = 5 * 1024 * 1024; // >90%: only <=5MB media now
-const FANOUT_BATCH = 10; // copyMessages ids per request (parts/album)
+const FANOUT_BATCH = 10; // recipient copy wave size (per-item copyMessage)
 const FANOUT_PARALLEL = 3; // recipients copied concurrently
 const SWEEP_PARALLEL = 6; // one wave per sweep batch (~6 locked/10), flood-guarded
 // DO duration is billed for wall-clock time while the object is awake
@@ -217,7 +217,11 @@ const READ_PENDING_FLUSH_MS = 120_000;
 const READ_MARK_COALESCE_MS = 120_000;
 const CACHE_FLUSH_MS = 120_000;
 const CACHED_KV_KEYS = new Set(["pending-channel-diff",
-  "pending-history-recovery", "bale-down-until"]);
+  "pending-history-recovery", "bale-down-until", "quota-rescue",
+  "channels-refresh", "channels-refresh-result", "bale-recipients",
+  "group-routes", "template-settings", "bale-update-offset",
+  "bale-poll-init", "parked-recovery-v2-offset",
+  "recipients-migrated-v1"]);
 // Conditional Bale polling: normally one getUpdates per 5 min (webhook
 // is primary). If a poll actually finds updates the webhook missed,
 // fast polling resumes for a window; a fresh webhook delivery proves
@@ -742,7 +746,9 @@ export class MtProtoState {
     // no delivery record. Restart/outage may lose pending copies.
     this.fanoutQueue = []; this.fanoutSeq = 0;
     this.fanoutSeenMem = new Map(); this.fanoutAdopted = false;
-    this.copyMessagesUnsupportedMem = false;
+    this.relayAlbumMem = null; // key -> stored album (loaded once)
+    this.lastSweepAtMem = new Map(); // channelId -> last safety sweep
+    this.deliveryLogMem = new Map(); // jobId -> aggregated delivery log
     this.jobsMem = null; this.jobsLoadPromise = null;
     this.kvMem = new Map(); // pending-diff/history + bale-down-until
     this.monitorConn = null; this.monitorConnAt = 0;
@@ -1047,7 +1053,7 @@ export class MtProtoState {
     const quota = q || await this.loadQuotaCounter();
     const level = quotaRescueLevel(quota.count);
     this.quotaRescueLevelMem = level;
-    let state = await this.get("quota-rescue", null);
+    let state = await this.cachedKv("quota-rescue", null);
     if (state && state.day !== quota.day) {
       await this.endQuotaRescue(state, quota);
       state = null;
@@ -1134,11 +1140,17 @@ export class MtProtoState {
   async put(key, value) {
     this.bumpWrites(1);
     if (CACHED_KV_KEYS.has(key)) this.kvMem.set(key, structuredClone(value));
+    if (key.startsWith("relay-album:") && this.relayAlbumMem) {
+      this.relayAlbumMem.set(key, structuredClone(value));
+    }
     return this.ctx.storage.put(key, value);
   }
   async del(key) {
     this.bumpWrites(1);
     this.kvMem.delete(key);
+    if (key.startsWith("relay-album:") && this.relayAlbumMem) {
+      this.relayAlbumMem.delete(key);
+    }
     return this.ctx.storage.delete(key);
   }
   // Hot-path KV reads served from memory after first load; put/del
@@ -1390,7 +1402,7 @@ export class MtProtoState {
   // alarm tick: a full getDialogs parse in a fetch invocation exceeded
   // the free-plan CPU limit (Error 1101).
   async startChannelRefresh(notify) {
-    const existing = await this.get("channels-refresh", null);
+    const existing = await this.cachedKv("channels-refresh", null);
     if (existing) return { started: false, alreadyRunning: true };
     await this.put("channels-refresh", {
       offsetDate: 0, offsetId: 0, offsetPeer: null, seenKeys: [],
@@ -1401,7 +1413,7 @@ export class MtProtoState {
     return { started: true };
   }
   async channelRefreshStep() {
-    const st = await this.get("channels-refresh", null);
+    const st = await this.cachedKv("channels-refresh", null);
     if (!st) return;
     try {
       const res = await this.rpc(
@@ -1498,11 +1510,11 @@ export class MtProtoState {
   // Each extra recipient: {id, enabled, title}. Fan-out copies the
   // owner's delivered messages with copyMessage, so files upload once.
   async recipients() {
-    let list = await this.get("bale-recipients", []);
+    let list = await this.cachedKv("bale-recipients", []);
     list = Array.isArray(list) ? list.filter((r) => r && r.id) : [];
     // One-time migration: former "limited admins" become recipients
     // so they keep receiving channel posts under the unified section.
-    if (!(await this.get("recipients-migrated-v1", false))) {
+    if (!(await this.cachedKv("recipients-migrated-v1", false))) {
       const extra = await this.get("bale-admins", []);
       const fromEnv = String(this.env.BALE_ADMIN_IDS || "")
         .split(",").flatMap((x) => x.trim().split(" "))
@@ -1531,7 +1543,7 @@ export class MtProtoState {
       && (await this.recipients()).some((r) => String(r.id) === String(id));
   }
   async templateSettings() {
-    const t = await this.get("template-settings", {});
+    const t = await this.cachedKv("template-settings", {});
     return {
       header: typeof t.header === "string" && t.header
         ? t.header : DEFAULT_HEADER_TEMPLATE,
@@ -1787,7 +1799,17 @@ export class MtProtoState {
       msgIds: job ? (job.messages || []).map((m) => m.id) : [],
     };
     this.lastDeliveryDirty = true;
-    console.log("bale delivered", method, "message_ids", ids.join(","));
+    // Aggregate per job: one log line at job completion instead of
+    // one per part/message (observability events on big files).
+    if (job && job.id) {
+      const agg = this.deliveryLogMem.get(job.id)
+        || { methods: {}, ids: [] };
+      agg.methods[method] = (agg.methods[method] || 0) + 1;
+      agg.ids.push(...ids);
+      this.deliveryLogMem.set(job.id, agg);
+    } else {
+      console.log("bale delivered", method, "message_ids", ids.join(","));
+    }
   }
   // Multipart delivery with ordered sentIds: a parallel part that
   // lands before its predecessor is held in partSentIds and flushed
@@ -1945,13 +1967,10 @@ export class MtProtoState {
     return true;
   }
   // Copy owner-delivered messages to extra recipients from ONE
-  // aggregate job: copyMessages batches of FANOUT_BATCH ids (parts /
-  // album in one request), up to FANOUT_PARALLEL recipients at once,
-  // per-recipient order preserved. Progress persists once per wave
-  // (not per message), so a restart resumes at r.next without
-  // re-copying delivered batches. If Bale rejects copyMessages
-  // outright, fall back to per-item copyMessage for the rest of the
-  // job. Transient trouble (incl. 429 retry_after) defers only that
+  // aggregate job: per-item copyMessage (Bale has no copyMessages
+  // handler, live-verified "handler not found", so never try it),
+  // up to FANOUT_PARALLEL recipients at once, per-recipient order
+  // preserved. Transient trouble (incl. 429 retry_after) defers only that
   // recipient; a permanent error retries 3 rounds, then warns the
   // owner naming the recipient and skips it. Owner-deleted source
   // messages skip silently.
@@ -2004,8 +2023,6 @@ export class MtProtoState {
         err.baleMethod = "sendMediaGroup"; err.baleStatus = 502;
         throw err;
       }
-      console.log("bale delivered sendMediaGroup(fanout)", mode,
-        "message_ids", ids.join(","));
       r.resultIds = [...(r.resultIds || []), ...ids];
       sentCount += ids.length;
       r.next += ids.length;
@@ -2119,60 +2136,28 @@ export class MtProtoState {
       }
       const batch = sourceIds.slice(r.next, batchEnd);
       try {
-        if (!this.copyMessagesUnsupportedMem && batch.length > 1) {
-          const result = await this.bale("copyMessages", {
-            chat_id: r.id,
-            from_chat_id: job.sourceChat,
-            message_ids: batch,
-          });
-          const ids = (Array.isArray(result) ? result : [result])
-            .map((m) => m && m.message_id)
-            .filter((v) => v !== undefined && v !== null);
-          if (!ids.length) {
-            const err = new Error("bale copyMessages: ok but no message_id");
-            err.baleMethod = "copyMessages"; err.baleStatus = 502;
-            throw err;
-          }
-          console.log("bale delivered copyMessages(fanout) message_ids", ids.join(","));
-          r.resultIds = [...(r.resultIds || []), ...ids];
-          r.next += batch.length;
-        } else {
-          // Per-item path: single message, or copyMessages fallback.
-          for (const sourceId of batch) {
-            try {
-              const result = await this.bale("copyMessage", {
-                chat_id: r.id,
-                from_chat_id: job.sourceChat,
-                message_id: sourceId,
-              });
-              console.log("bale delivered copyMessage(fanout) message_id", result && result.message_id);
-              if (result && result.message_id !== undefined) {
-                r.resultIds = [...(r.resultIds || []), result.message_id];
-              }
-            } catch (err) {
-              if (/message not found|message_id_invalid/i
-                  .test(String((err && err.message) || err))) {
-                console.log("fanout source message gone, skipping", sourceId);
-                r.missing = (r.missing || 0) + 1;
-              } else throw err;
+        for (const sourceId of batch) {
+          try {
+            const result = await this.bale("copyMessage", {
+              chat_id: r.id,
+              from_chat_id: job.sourceChat,
+              message_id: sourceId,
+            });
+            if (result && result.message_id !== undefined) {
+              r.resultIds = [...(r.resultIds || []), result.message_id];
             }
-            r.next++;
+          } catch (err) {
+            if (/message not found|message_id_invalid/i
+                .test(String((err && err.message) || err))) {
+              console.log("fanout source message gone, skipping", sourceId);
+              r.missing = (r.missing || 0) + 1;
+            } else throw err;
           }
+          r.next++;
         }
         r.attempts = 0; r.transientAttempts = 0; r.readyAt = 0;
       } catch (err) {
         const desc = String((err && err.message) || err);
-        if (batch.length > 1 && err.baleMethod === "copyMessages"
-            && classifyBaleError(err) === "permanent"
-            && !/chat not found|bot was blocked|user is deactivated|forbidden/i.test(desc)) {
-          // copyMessages itself refused (unsupported method / bad
-          // batch): nothing was copied, per-item path isolates any
-          // single bad source id from here on.
-          console.log("fanout copyMessages rejected, per-item fallback",
-            desc.slice(0, 120));
-          this.copyMessagesUnsupportedMem = true;
-          continue;
-        }
         if (classifyBaleError(err) === "transient") {
           r.transientAttempts = (r.transientAttempts || 0) + 1;
           r.readyAt = Date.now() + (err.baleRetryAfter
@@ -2406,7 +2391,7 @@ export class MtProtoState {
   // Separate Telegram BOT (TG_BOT_TOKEN); the MTProto user session is
   // never used here. Routes/settings live in DO storage and are managed
   // from the Bale bot. Relay jobs ride the same persistent queue.
-  async groupRoutes() { return this.get("group-routes", []); }
+  async groupRoutes() { return this.cachedKv("group-routes", []); }
   async saveGroupRoutes(routes) {
     await this.put("group-routes", routes);
   }
@@ -2608,7 +2593,9 @@ export class MtProtoState {
     // get-push-put must be serialized or items overwrite each other.
     let readyAt = 0;
     await this.withAlbumLock(key, async () => {
-      const stored = await this.get(key, null);
+      const stored = this.relayAlbumMem && this.relayAlbumMem.has(key)
+        ? structuredClone(this.relayAlbumMem.get(key))
+        : await this.get(key, null);
       const items = stored && Array.isArray(stored.items) ? stored.items : [];
       if (!items.some((m) => m.message_id === message.message_id)) items.push(message);
       readyAt = Date.now() + RELAY_ALBUM_DELAY_MS;
@@ -2626,7 +2613,14 @@ export class MtProtoState {
     await this.alarmAt(readyAt + 50).catch(() => {});
   }
   async flushRelayAlbums() {
-    const map = await this.listKv({ prefix: "relay-album:" });
+    // Load persisted relay albums once per DO instance; afterwards
+    // bufferRelayAlbum/flush keep this map coherent via put/del, so
+    // the 10s tick no longer lists the relay-album prefix every time.
+    // A restart reloads from storage, so buffered albums survive.
+    if (!this.relayAlbumMem) {
+      this.relayAlbumMem = new Map(await this.listKv({ prefix: "relay-album:" }));
+    }
+    const map = new Map(this.relayAlbumMem);
     const now = Date.now();
     let flushed = false;
     let nextReadyAt = Infinity;
@@ -2640,7 +2634,9 @@ export class MtProtoState {
       // Claim under the album lock and re-check readiness: a late item
       // may have extended readyAt after the list snapshot.
       const stored = await this.withAlbumLock(key, async () => {
-        const cur = await this.get(key, null);
+        const cur = this.relayAlbumMem && this.relayAlbumMem.has(key)
+          ? structuredClone(this.relayAlbumMem.get(key))
+          : await this.get(key, null);
         if (!cur || (cur.readyAt || 0) > Date.now()) return null;
         await this.del(key);
         return cur;
@@ -2648,7 +2644,8 @@ export class MtProtoState {
       if (!stored) {
         // Late item extended the window (or another flush claimed
         // it): refresh the in-memory schedule from storage.
-        const cur = await this.get(key, null);
+        const cur = this.relayAlbumMem && this.relayAlbumMem.has(key)
+          ? this.relayAlbumMem.get(key) : await this.get(key, null);
         if (cur && (cur.readyAt || 0) > Date.now()) {
           this.relayAlbumReady.set(key, cur.readyAt);
           nextReadyAt = Math.min(nextReadyAt, cur.readyAt);
@@ -3477,6 +3474,13 @@ export class MtProtoState {
     await this.put(`job:${job.id}`, job);
   }
   async deleteJob(job) {
+    const agg = this.deliveryLogMem.get(job.id);
+    if (agg) {
+      this.deliveryLogMem.delete(job.id);
+      console.log("bale delivered job", job.id,
+        Object.entries(agg.methods).map(([m, n]) => `${m}x${n}`).join(" "),
+        "message_ids", agg.ids.join(","));
+    }
     if (this.jobsMem) this.jobsMem.delete(job.id);
     this.sqlExec("DELETE FROM chunks WHERE job = ?", job.id);
     await this.del(`job:${job.id}`);
@@ -4116,6 +4120,7 @@ export class MtProtoState {
     if (!locked.length) return;
     const conn = sharedConn || await this.openMonitorConnection();
     const fetchedIds = new Set();
+    const seenFreshIds = new Set(); // in fast page, no new top post
     if (Date.now() >= (this.dialogsFloodUntil || 0)
         && (this.quotaRescueLevelMem || 0) < 2) {
       try {
@@ -4135,18 +4140,27 @@ export class MtProtoState {
           if (!ch || !d.topMessage) continue;
           const watermark = Math.max(ch.lastAcceptedId || 0,
             ch.lastDeliveredId || 0);
-          if (d.topMessage <= watermark) continue;
+          if (d.topMessage <= watermark) {
+            seenFreshIds.add(String(ch.id));
+            continue;
+          }
           const top = res.messages.find((m) =>
             m.peerKind === "channel" && String(m.peerId) === String(d.peerId)
             && m.id === d.topMessage);
           // Pre-baseline top post: nothing to fetch (off-period).
-          if (top && baselineSec && top.date && top.date < baselineSec) continue;
+          if (top && baselineSec && top.date && top.date < baselineSec) {
+            seenFreshIds.add(String(ch.id));
+            continue;
+          }
           changed.push(ch);
         }
         if (changed.length) {
           this.lastActivityAt = Date.now();
           next.lastActivityAt = this.lastActivityAt;
-          for (const ch of changed) fetchedIds.add(String(ch.id));
+          for (const ch of changed) {
+            fetchedIds.add(String(ch.id));
+            this.lastSweepAtMem.set(String(ch.id), Date.now());
+          }
           await this.sweepBatch(changed, conn, baselineSec);
         }
       } catch (err) {
@@ -4179,13 +4193,38 @@ export class MtProtoState {
     }
     let cursor = next.sweepCursor || 0;
     const batch = [];
+    // Safety sweep only channels absent from the fast dialogs page,
+    // plus seen channels whose last safety sweep is stale (>30 min,
+    // so a missed post below the watermark is still recovered), a
+    // never-synced channel (no pts), or one with a pending album /
+    // pending difference recovery. Seen-fresh channels are skipped
+    // this cycle without backfilling, which is where the RPC saving
+    // comes from; fast detection latency is unchanged.
+    const pendingAlbumChannels = new Set((await this.listJobs())
+      .filter((j) => j.albumKey && j.stage === "prepare")
+      .map((j) => String(j.channelId)));
+    const pendingDiffChannels = new Set([
+      ...(await this.cachedKv("pending-channel-diff", [])),
+      ...(await this.cachedKv("pending-history-recovery", [])),
+    ].map((x) => String(x.channelId)));
     for (let i = 0; i < Math.min(batchSize, locked.length); i++) {
       const ch = locked[(cursor + i) % locked.length];
-      if (!fetchedIds.has(String(ch.id))) batch.push(ch);
+      const id = String(ch.id);
+      if (fetchedIds.has(id)) continue;
+      if (seenFreshIds.has(id) && ch.pts
+          && !pendingAlbumChannels.has(id)
+          && !pendingDiffChannels.has(id)
+          && Date.now() - (this.lastSweepAtMem.get(id) || 0) < 1800_000) {
+        continue;
+      }
+      batch.push(ch);
     }
     next.sweepCursor = (cursor + Math.min(batchSize, locked.length))
       % locked.length;
-    if (batch.length) await this.sweepBatch(batch, conn, baselineSec);
+    if (batch.length) {
+      await this.sweepBatch(batch, conn, baselineSec);
+      for (const ch of batch) this.lastSweepAtMem.set(String(ch.id), Date.now());
+    }
   }
 
   async sweepBatch(batch, conn, baselineSec) {
@@ -4769,8 +4808,8 @@ export class MtProtoState {
     if (pos < end) throw new Error("temp chunk missing");
     return out;
   }
-  // Raw chunk rows for derived data (deflated copies live at
-  // fileIdx 100+i so originals stay untouched for other fallbacks).
+  // Raw chunk rows for derived data (encrypted copies live at
+  // fileIdx 200+i so originals stay untouched).
   storeRawChunk(job, fileIdx, offset, data, rowSize) {
     let pos = 0;
     while (pos < data.length) {
@@ -4814,75 +4853,6 @@ export class MtProtoState {
     if (pos < end) throw new Error("temp chunk missing");
     return out;
   }
-  // Deflate each file into raw chunk rows (streaming, bounded
-  // memory) for the compressed-ZIP fallback level.
-  // Chunked/time-capped deflate: each call feeds <=8MB / <=7s, so a
-  // large file never holds one invocation (Error 1101). The
-  // CompressionStream session lives in memory; a DO reset restarts
-  // only the current file. Returns true when all files are ready.
-  async prepareDeflated(job) {
-    if (job.deflated) return true;
-    job.rawRowSize = ROW_NEW;
-    const sizes = job.deflateSizes || {};
-    const deadline = Date.now() + 7_000;
-    if (!this.deflateSessions) this.deflateSessions = new Map();
-    for (let i = 0; i < job.files.length; i++) {
-      if (sizes[i] !== undefined) continue;
-      const file = job.files[i];
-      let sess = this.deflateSessions.get(job.id);
-      if (!sess || sess.i !== i) {
-        const cs = new CompressionStream("deflate-raw");
-        sess = { i, writer: cs.writable.getWriter(), inputOff: 0,
-          outOff: 0, buf: [], bufBytes: 0, pump: null };
-        const reader = cs.readable.getReader();
-        sess.pump = (async () => {
-          const flush = () => {
-            if (!sess.buf.length) return;
-            this.storeChunkPieces(job, 100 + i, sess.outOff, sess.buf,
-              { rowSize: job.rawRowSize, fileSize: 0, exactPartial: true });
-            sess.outOff += sess.bufBytes;
-            sess.buf = []; sess.bufBytes = 0;
-          };
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            sess.buf.push(value); sess.bufBytes += value.length;
-            if (sess.bufBytes >= job.rawRowSize) flush();
-          }
-          flush();
-        })();
-        this.deflateSessions.set(job.id, sess);
-      }
-      let fed = 0;
-      while (sess.inputOff < file.size && fed < 8 * 1024 * 1024
-          && Date.now() < deadline) {
-        const end = Math.min(file.size, sess.inputOff + ROW_NEW);
-        await sess.writer.write(this.readRange(job, i, sess.inputOff, end));
-        fed += end - sess.inputOff;
-        sess.inputOff = end;
-      }
-      if (sess.inputOff < file.size) {
-        job.deflateSizes = sizes;
-        await this.saveJob(job);
-        return false;
-      }
-      await sess.writer.close();
-      await sess.pump;
-      sizes[i] = sess.outOff;
-      if (this.deflateSessions) this.deflateSessions.delete(job.id);
-      console.log("deflated file", job.id, i, file.size, "->", sess.outOff);
-      if (Date.now() >= deadline && i < job.files.length - 1) {
-        job.deflateSizes = sizes;
-        await this.saveJob(job);
-        return false;
-      }
-    }
-    job.deflated = sizes;
-    delete job.deflateSizes;
-    await this.saveJob(job);
-    return true;
-  }
-
   // One alarm tick downloads in a burst: batches of DOWNLOAD_PARALLEL
   // 1MB chunks fetched concurrently over reusable MTProto connections,
   // stored in order, progress saved after every batch (job state from
@@ -5326,13 +5296,6 @@ export class MtProtoState {
         : postBytes,
     });
     job.files.forEach((f, i) => {
-      // Fallback level 5+: real deflate compression (method 8) —
-      // Bale content-scans stored ZIPs and rejects e.g. an .apk
-      // entry even renamed; a normally compressed archive is the
-      // standard packaging it accepts for other zips.
-      const deflated = (job.docFallback || 0) >= 5
-        && (job.docFallback || 0) < ZIP_PASSWORD_FB && job.deflated
-        && job.deflated[i] !== undefined;
       const encrypted = (job.docFallback || 0) >= ZIP_PASSWORD_FB;
       entries.push({
         flags: (encrypted ? 0x0801 : 0x0800) | ((opts.descriptor || (encrypted && job.encDownload)) ? 0x0008 : 0),
@@ -5341,13 +5304,12 @@ export class MtProtoState {
         name: (job.docFallback || 0) >= 2
           ? neutralInnerName(f.fileName || `file_${i + 1}`)
           : (f.fileName || `file_${i + 1}`),
-        size: encrypted ? f.size + 12
-          : deflated ? job.deflated[i] : f.size,
+        size: encrypted ? f.size + 12 : f.size,
         uncompSize: f.size,
-        method: encrypted ? 0 : deflated ? 8 : 0,
+        method: 0,
         crc: f.crc >>> 0,
         fileIdx: i,
-        rawFileIdx: encrypted ? 200 + i : deflated ? 100 + i : null,
+        rawFileIdx: encrypted ? 200 + i : null,
       });
     });
     // Dedupe names.
@@ -5621,7 +5583,7 @@ export class MtProtoState {
     if (this.streamCrcCommit) this.streamCrcCommit.delete(job.id);
   }
   // Bale packaging fallback beyond neutral name needs stored bytes
-  // (deflate/password): drop streaming, re-download into temp rows.
+  // (password): drop streaming, re-download into temp rows.
   switchToStoredDownload(job, opts = {}) {
     job.stage = "download";
     job.fileIdx = 0;
@@ -6233,7 +6195,7 @@ export class MtProtoState {
       }
       const fb = job.docFallback || 0;
       if (job.stage === "stream" && fb >= 2) {
-        // Inner-rename/deflate/password packaging needs stored bytes.
+        // Inner-rename/password packaging needs stored bytes.
         // fb2/fb3 keep the same part boundaries: delivered parts
         // stay valid, resume at the first undelivered part.
         this.switchToStoredDownload(job, { preservePartIdx: fb <= 3 });
@@ -6241,9 +6203,15 @@ export class MtProtoState {
         return false;
       }
       try {
-        if (fb >= 5 && fb < ZIP_PASSWORD_FB && !job.deflated) {
-          const ready = await this.prepareDeflated(job);
-          if (!ready) return false; // chunked deflate slice done
+        if (fb >= 5 && fb < ZIP_PASSWORD_FB) {
+          // Legacy deflate-packaging job (path removed): restart as
+          // one complete password-zip set, superseded parts deleted.
+          job.docFallback = ZIP_PASSWORD_FB;
+          delete job.deflated; delete job.deflateSizes; delete job.partSize;
+          await this.restartPackaging(job, "legacy-deflate-to-password-zip");
+          if (job.stage === "stream") this.switchToStoredDownload(job);
+          await this.saveJob(job, true);
+          return false;
         }
         if (fb >= ZIP_PASSWORD_FB && !job.encrypted) {
           const ready = await this.prepareEncrypted(job);
@@ -6254,7 +6222,6 @@ export class MtProtoState {
         // Stored bytes gone (e.g. recovered job): re-download, keep
         // the fallback level, never park on missing temp chunks.
         console.error("temp chunks missing, re-download", job.id, "fb", fb);
-        delete job.deflated; delete job.deflateSizes;
         delete job.encrypted; delete job.encryptState;
         this.switchToStoredDownload(job, { preservePartIdx: fb <= 3 });
         await this.saveJob(job, true);
@@ -7555,7 +7522,7 @@ export class MtProtoState {
         }
       })().catch((err) => console.error("relay lane failed", String((err && err.message) || err)));
 
-      if (!(await this.get("parked-recovery-v2-offset", false))) {
+      if (!(await this.cachedKv("parked-recovery-v2-offset", false))) {
         await this.put("parked-recovery-v2-offset", true);
         await this.recoverParked().catch((err) =>
           console.error("parked recovery failed",
@@ -7625,7 +7592,7 @@ export class MtProtoState {
           }
         };
       } else if (monitorDue) monitorStep = () => this.monitor();
-      else if (await this.get("channels-refresh", null)) {
+      else if (await this.cachedKv("channels-refresh", null)) {
         monitorStep = () => this.channelRefreshStep();
       } else if (settings.monitoring && resyncAccountDone
           && await this.cachedKv("pending-history-recovery", [])
@@ -7710,7 +7677,7 @@ export class MtProtoState {
             this.cachedKv("pending-channel-diff", []),
             this.cachedKv("pending-history-recovery", []),
             this.readPending(),
-            this.get("channels-refresh", null)]);
+            this.cachedKv("channels-refresh", null)]);
         const now = Date.now();
         let delay;
         const floodBlocked = (mt.floodUntil || 0) > now || (mt.backoffUntil || 0) > now;
@@ -7786,6 +7753,20 @@ export class MtProtoState {
       }
       this.busy = false;
     }
+  }
+  // Cron is only a backup for the alarm chain: skip the full tick
+  // when an alarm is already scheduled in the future (chain healthy)
+  // or a tick is running. Run only when no alarm exists or it is
+  // overdue by >30s, i.e. the chain is genuinely behind/dead.
+  async cronTick() {
+    if (this.busy) return { ok: true, skipped: "busy" };
+    const alarm = await this.ctx.storage.getAlarm();
+    const now = Date.now();
+    if (alarm !== null && alarm > now - 30_000) {
+      return { ok: true, skipped: "alarm-healthy", alarmAt: alarm };
+    }
+    await this.tick();
+    return { ok: true, skipped: null, alarmAt: alarm };
   }
   async alarm() {
     this.nextAlarmAt = 0;
@@ -8927,8 +8908,8 @@ export class MtProtoState {
       this.balePollGapMs || 2_000);
     if (!force && this.lastBalePoll && now - this.lastBalePoll < pollGap) return;
     this.lastBalePoll = now;
-    let offset = await this.get("bale-update-offset", 0);
-    const firstDrain = !(await this.get("bale-poll-init", false));
+    let offset = await this.cachedKv("bale-update-offset", 0);
+    const firstDrain = !(await this.cachedKv("bale-poll-init", false));
     for (let batch = 0; batch < 10; batch++) {
       let updates;
       try {
@@ -8984,19 +8965,6 @@ export class MtProtoState {
       if (updates.length < 50) return;
     }
   }
-  async simulateStart() {
-    await this.handleBaleUpdate({
-      message: {
-        message_id: 0,
-        from: { id: Number(this.adminId()) },
-        chat: { id: Number(this.adminId()), type: "private" },
-        date: Math.floor(Date.now() / 1000),
-        text: "/start",
-      },
-    });
-    return { lastBaleUpdate: await this.get("last-bale-update", null) };
-  }
-
   async status() {
     const s = await this.mt();
     const [jobs, lastDelivery, lastJobError, channels, settings,
@@ -9006,8 +8974,8 @@ export class MtProtoState {
       this.get("last-job-error", null), this.channels(), this.settings(),
       this.get("bale-outage", null), this.readPending(),
       this.listKv({ prefix: "parked:" }),
-      this.get("channels-refresh", null),
-      this.get("channels-refresh-result", null), this.groupRoutes(),
+      this.cachedKv("channels-refresh", null),
+      this.cachedKv("channels-refresh-result", null), this.groupRoutes(),
       this.lastRelayMem || this.get("last-relay-delivery", null),
       this.lastTgUpdateMem || this.get("last-tg-update", null)]);
     const intervalMs = this.monitorIntervalMs(settings, channels);
@@ -9058,7 +9026,7 @@ export class MtProtoState {
         ? new Date(this.savedCheckMem || settings.savedCheckAt).toISOString() : null,
       quota: await this.quotaStatus().then(({ metrics, ...q }) => q),
       limits: await this.limitsStatus(null),
-      quotaRescue: await this.get("quota-rescue", null)
+      quotaRescue: await this.cachedKv("quota-rescue", null)
         .then((r) => r && { level: r.level, percent: r.percent,
           pinned: !!r.pinned, pinError: r.pinError || null }),
       pendingPosts: jobs.filter((j) => j.stage === "pending").length,
@@ -9099,88 +9067,6 @@ export class MtProtoState {
   }
 
 
-  // Authenticated diagnostics for one channel/message (metadata only,
-  // never access hashes or post text). Outer route is hash-gated.
-  async debugChannel(channelId, msgId) {
-    const channels = await this.channels();
-    const ch = channels.find((c) => String(c.id) === String(channelId));
-    if (!ch) return { found: false };
-    const locked = channels.filter((c) => c.locked);
-    const s = await this.mt();
-    const jobs = await this.listJobs();
-    const out = {
-      found: true,
-      channel: {
-        id: String(ch.id), title: ch.title, username: ch.username,
-        locked: !!ch.locked, pts: ch.pts || 0,
-        capMB: ch.capMB || DEFAULT_CAP_MB,
-        zip: this.zipEnabled(ch), zipConfigured: !!ch.zipConfigured,
-      },
-      lockedIndex: locked.findIndex((c) => String(c.id) === String(channelId)),
-      lockedCount: locked.length,
-      registryTotal: channels.length,
-      registryIndex: channels.findIndex((c) => String(c.id) === String(channelId)),
-      listIndex: [...channels]
-        .sort((a, b) => String(a.title).localeCompare(String(b.title)))
-        .findIndex((c) => String(c.id) === String(channelId)),
-      sweepCursor: s.sweepCursor || 0,
-      checks: s.checks || 0,
-      lastCheck: s.lastCheck ? new Date(s.lastCheck).toISOString() : null,
-      seen: msgId ? this.isSeen(ch.id, msgId) : null,
-      delivered: msgId ? await this.isDelivered(ch.id, msgId) : null,
-      queuedJobs: jobs
-        .filter((j) => String(j.channelId) === String(channelId))
-        .map((j) => ({
-          id: j.id, stage: j.stage, mode: j.mode,
-          msgIds: j.messages.map((m) => m.id),
-          readyAt: j.readyAt ? new Date(j.readyAt).toISOString() : null,
-          attempts: j.attempts || 0, error: j.error || null,
-        })),
-      pendingChannelDiff: await this.cachedKv("pending-channel-diff", []),
-    };
-    if (msgId) {
-      try {
-        const messages = await this.rpc(
-          encodeGetChannelMessages(ch.id, ch.accessHash, [msgId]),
-          { decode: parseChannelMessages });
-        const m = messages[0] || null;
-        out.message = m && {
-          id: m.id, date: new Date(m.date * 1000).toISOString(),
-          groupedId: m.groupedId, textLen: (m.text || "").length,
-          media: m.media && {
-            kind: m.media.kind, mime: m.media.mime, size: m.media.size,
-            dcId: m.media.dcId, isVideo: !!m.media.isVideo,
-            sticker: !!m.media.sticker, stickerKind: m.media.stickerKind || null,
-            fileName: m.media.fileName || null,
-          },
-        };
-      } catch (err) {
-        out.messageError = String((err && err.message) || err);
-      }
-    }
-    try {
-      const diff = await this.rpc(
-        encodeGetChannelDifference(ch.id, ch.accessHash, ch.pts || 1, 100),
-        { decode: parseChannelDifference });
-      out.channelDifference = {
-        kind: diff.kind, pts: diff.pts || null,
-        final: diff.final !== false,
-        messageIds: (diff.messages || []).map((m) => m.id),
-      };
-    } catch (err) {
-      out.channelDifferenceError = String((err && err.message) || err);
-    }
-    try {
-      const history = await this.rpc(
-        encodeGetChannelHistory(ch.id, ch.accessHash, 5),
-        { decode: parseChannelHistory });
-      out.latestIds = history.filter((m) => m && m.id).map((m) => m.id);
-    } catch (err) {
-      out.historyError = String((err && err.message) || err);
-    }
-    return out;
-  }
-
   async fetch(request) {
     this.bumpMetric("doRequests");
     if (request.headers.get("x-worker-req")) {
@@ -9193,11 +9079,8 @@ export class MtProtoState {
   async fetchInner(request) {
     const url = new URL(request.url);
     if (url.pathname === "/status") return Response.json(await this.status());
-    if (url.pathname === "/debug" && request.method === "POST") {
-      const body = await request.json().catch(() => ({}));
-      return Response.json(await this.debugChannel(body.channelId, body.msgId));
-    }
     if (url.pathname === "/tick") { await this.tick(); return Response.json({ ok: true }); }
+    if (url.pathname === "/cron") return Response.json(await this.cronTick());
     if (url.pathname === "/bale" && request.method === "POST") {
       this.lastBaleWebhookAt = Date.now();
       this.balePollFastUntil = 0; // webhook proven healthy: slow poll
@@ -9225,34 +9108,6 @@ export class MtProtoState {
     if (url.pathname === "/balewebhook" && request.method === "POST") {
       return Response.json({ ok: true, ...(await this.resetBaleWebhook()) });
     }
-    if (url.pathname === "/simstart" && request.method === "POST") {
-      return Response.json({ ok: true, ...(await this.simulateStart()) });
-    }
-    if (url.pathname === "/balesim" && request.method === "POST") {
-      const body = await request.json().catch(() => null);
-      if (!body) return Response.json({ ok: false, error: "bad body" });
-      // {sim:"admin-text", text, updateId?, messageId?} builds an
-      // admin private-chat update server-side (admin id never leaves
-      // the Worker); otherwise body is a raw Bale update.
-      const update = body.sim === "admin-text" ? {
-        update_id: body.updateId,
-        message: {
-          message_id: body.messageId,
-          from: { id: Number(this.adminId()) },
-          chat: { id: Number(this.adminId()), type: "private" },
-          date: Math.floor(Date.now() / 1000),
-          text: String(body.text || ""),
-        },
-      } : body;
-      try {
-        const r = await this.handleBaleUpdate(update);
-        return Response.json({ ok: true, result: r || null,
-          lastBaleUpdate: await this.get("last-bale-update", null) });
-      } catch (err) {
-        return Response.json({ ok: false,
-          error: String((err && err.message) || err) });
-      }
-    }
     if (url.pathname === "/tgbot" && request.method === "POST") {
       const update = await request.json().catch(() => null);
       if (!update) return Response.json({ ok: true });
@@ -9268,34 +9123,6 @@ export class MtProtoState {
     }
     if (url.pathname === "/tginfo" && request.method === "POST") {
       return Response.json({ ok: true, ...(await this.tgBotInfo()) });
-    }
-    if (url.pathname === "/tgsim" && request.method === "POST") {
-      const update = await request.json().catch(() => null);
-      if (!update) return Response.json({ ok: false, error: "bad update" });
-      try {
-        return Response.json(await this.handleTgBotUpdate(update));
-      } catch (err) {
-        return Response.json({ ok: false,
-          error: String((err && err.message) || err) });
-      }
-    }
-    if (url.pathname === "/dctest" && request.method === "POST") {
-      const body = await request.json().catch(() => ({}));
-      const dc = Number(body.dc) || 2;
-      const out = { dc };
-      try {
-        await this.invalidateDcAuth(dc);
-        const r = await this.resolveDcAuth(dc);
-        out.resolved = true; out.authorized = true;
-        const { encodeGetState: egs } = await import("./tl.js").catch(() => ({}));
-        out.note = "resolve ok";
-      } catch (err) {
-        out.error = String((err && err.message) || err).slice(0, 200);
-      }
-      const all = await this.get("dc-auth", {});
-      out.dcAuthKeys = Object.keys(all);
-      out.entryAuthorized = !!(all[dc] && all[dc].authorized);
-      return Response.json(out);
     }
     if (url.pathname === "/parked" && request.method === "POST") {
       const map = await this.listKv({ prefix: "parked:" });
@@ -9354,6 +9181,7 @@ export class MtProtoState {
       this.settingsMem = settings;
       this.channelsMem = null;
       this.jobsMem = null; this.kvMem.clear(); this.readPendingMem = null;
+      this.relayAlbumMem = null; this.lastSweepAtMem.clear();
       await this.ctx.storage.put("state-imported", true);
       await this.ctx.storage.put("seeded", true);
       return Response.json({ ok: true, kv: kvCount, seen: seenCount });
@@ -9430,13 +9258,6 @@ export default {
     if (url.pathname === recoverPath && request.method === "POST") {
       return stub.fetch("https://mtproto-state/recover", { method: "POST", headers: { "x-worker-req": "1" } });
     }
-    const debugPath = `/debug/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
-    if (url.pathname === debugPath && request.method === "POST") {
-      return stub.fetch("https://mtproto-state/debug", {
-        method: "POST", headers: { "content-type": "application/json", "x-worker-req": "1" },
-        body: await request.text(),
-      });
-    }
     const recoverMsgPath = `/recovermsg/${(await sha256Hex(env.MT_SESSION || "")).slice(0, 32)}`;
     if (url.pathname === recoverMsgPath && request.method === "POST") {
       return stub.fetch("https://mtproto-state/recovermsg", {
@@ -9445,8 +9266,8 @@ export default {
       });
     }
     const diagHash = (await sha256Hex(env.MT_SESSION || "")).slice(0, 32);
-    for (const name of ["baleinfo", "balewebhook", "simstart", "refreshchannels",
-      "tgsetup", "tginfo", "routes", "tgsim", "balesim", "parked", "dctest"]) {
+    for (const name of ["baleinfo", "balewebhook", "refreshchannels",
+      "tgsetup", "tginfo", "routes", "parked"]) {
       if (url.pathname === `/${name}/${diagHash}` && request.method === "POST") {
         return stub.fetch(`https://mtproto-state/${name}`, {
           method: "POST", headers: { "content-type": "application/json" },
@@ -9458,6 +9279,6 @@ export default {
   },
   async scheduled(_event, env, ctx) {
     const stub = env.MT_STATE.get(env.MT_STATE.idFromName("main"));
-    ctx.waitUntil(stub.fetch("https://mtproto-state/tick"));
+    ctx.waitUntil(stub.fetch("https://mtproto-state/cron"));
   },
 };
