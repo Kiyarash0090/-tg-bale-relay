@@ -19,7 +19,7 @@ import {
   encodeExportAuthorization, encodeImportAuthorization, encodeGetFile,
   encodeGetChannelMessages, encodeGetChannelHistory, parseChannelHistory,
   encodeGetPeerDialogs, parsePeerDialogs, encodeReadHistory, parseBool,
-  encodeGetDialogs, parseDialogsPage,
+  encodeGetDialogs, parseDialogsPage, parseDialogsHeads,
   parseDifference, parseChannelDifference,
   parseGetState, parseExportedAuthorization, parseUploadFile, parseChannelMessages,
   encodeResolveUsername, parseResolvedPeer,
@@ -4100,8 +4100,14 @@ export class MtProtoState {
     if (Date.now() >= (this.dialogsFloodUntil || 0)
         && (this.quotaRescueLevelMem || 0) < 2) {
       try {
-        const res = await conn.call(encodeGetDialogs({ limit: 20 }),
-          { decode: parseDialogsPage, timeoutMs: 25_000 });
+        // Light page: limit 10 + head-only parse. A channel with new
+        // posts (burst included) jumps to the top of the dialog list,
+        // so it surfaces here in the same check; its posts are then
+        // fetched in full via getChannelDifference pagination in
+        // sweepBatch. Anything pushed off-page by >10 simultaneously
+        // active dialogs is caught by the rotating sweep below.
+        const res = await conn.call(encodeGetDialogs({ limit: 10 }),
+          { decode: parseDialogsHeads, timeoutMs: 25_000 });
         const byId = new Map(locked.map((c) => [String(c.id), c]));
         const changed = [];
         for (const d of res.dialogs) {
@@ -7466,6 +7472,31 @@ export class MtProtoState {
   }
 
   // ---------- scheduler ----------
+  // Pick the next runnable non-relay job. Per-channel order: an upload
+  // may not overtake an earlier unfinished job from the same channel
+  // (a small post may pass an earlier LARGE transfer); recipient
+  // copies keep post order among themselves.
+  pickReadyJob(jobs, now, baleDown) {
+    const blockedByEarlier = (j) => ((j.stage === "upload" || j.stage === "stream" || j.stage === "relay-upload")
+      && jobs.some((o) => o.id < j.id && o.stage !== "pending"
+        && String(o.channelId) === String(j.channelId)
+        && !(jobEstimatedBytes(j) <= PART
+          && jobEstimatedBytes(o) > PART)))
+      || (j.kind === "fanout"
+        && jobs.some((o) => o.id < j.id && o.kind === "fanout"));
+    return jobs
+      .filter((j) => j.kind !== "group-relay")
+      .filter((j) => !this.processingJobs.has(j.id))
+      .filter((j) => (j.readyAt || 0) <= now)
+      .filter((j) => !(baleDown && (j.stage === "upload" || j.stage === "stream"
+        || (j.stage === "relay-upload" && j.direction === "tg2bale"))))
+      .filter((j) => !blockedByEarlier(j))
+      .filter((j) => quotaAllowsJob(j, this.quotaRescueLevelMem || 0))
+      .sort((a, b) => jobRank(a) - jobRank(b)
+        || (a.totalSize || 0) - (b.totalSize || 0)
+        || a.id.localeCompare(b.id))[0] || null;
+  }
+
   async tick() {
     if (this.busy) return;
     this.busy = true;
@@ -7534,30 +7565,7 @@ export class MtProtoState {
           await this.deleteJob(j);
         }
       }
-      const blockedByEarlier = (j) => ((j.stage === "upload" || j.stage === "stream" || j.stage === "relay-upload")
-        && jobs.some((o) => o.id < j.id && o.stage !== "pending"
-          && String(o.channelId) === String(j.channelId)
-          // A small post may overtake an earlier LARGE transfer
-          // from the same channel; order among similar sizes holds.
-          && !(jobEstimatedBytes(j) <= PART
-            && jobEstimatedBytes(o) > PART)))
-        // Recipient copies keep post order: a fan-out job never
-        // overtakes an earlier unfinished fan-out job.
-        || (j.kind === "fanout"
-          && jobs.some((o) => o.id < j.id && o.kind === "fanout"));
-      const readyJob = jobs
-        .filter((j) => j.kind !== "group-relay")
-        .filter((j) => !this.processingJobs.has(j.id))
-        .filter((j) => (j.readyAt || 0) <= now)
-        .filter((j) => !(baleDown && (j.stage === "upload" || j.stage === "stream"
-          || (j.stage === "relay-upload" && j.direction === "tg2bale"))))
-        .filter((j) => !blockedByEarlier(j))
-        .filter((j) => quotaAllowsJob(j, this.quotaRescueLevelMem || 0))
-        .sort((a, b) => {
-          return jobRank(a) - jobRank(b)
-            || (a.totalSize || 0) - (b.totalSize || 0)
-            || a.id.localeCompare(b.id);
-        })[0];
+      const readyJob = this.pickReadyJob(jobs, now, baleDown);
       const floodBlocked = (s.floodUntil || 0) > now || (s.backoffUntil || 0) > now;
       const resyncPending = !!(settings.monitoring
         && settings.monitoringResync);
@@ -7607,15 +7615,45 @@ export class MtProtoState {
           console.error("history recovery failed", String(err && err.message || err)));
       }
       this.lastTickRanJob = !!readyJob;
+      // Continue the file-job loop inside THIS tick until the next
+      // monitor check is due, instead of ending the tick after one
+      // ~9s burst and re-waking via a 100ms alarm with full tick
+      // overhead (poll/relay/settings/job selection) each time.
+      // Each iteration re-picks from the fresh queue, so per-channel
+      // order, small-job priority, Bale-outage and quota gates are
+      // re-evaluated exactly as a fresh tick would. A new step only
+      // starts while >1.5s remains before the monitor deadline, so
+      // the 10s check cadence is preserved; the alarm chain in
+      // finally still bounds recovery if this invocation dies.
+      const jobDeadline = settings.monitoring
+        ? Math.max(now + 1_000,
+            (monitorDue ? now + MONITOR_FAST_MS
+              : this.nextMonitorAt(settings, channels, s)) - 250)
+        : now + 30_000;
       const jobStep = async () => {
-        if (readyJob) { await this.processJobStep(readyJob); return; }
-        if (await this.processFanoutMem().catch((err) => {
-          console.error("fanout failed", String((err && err.message) || err));
-          return false;
-        })) return;
-        if (readDue) {
-          await this.processReadMarks().catch((err) =>
-            console.error("read marks failed", String((err && err.message) || err)));
+        let job = readyJob;
+        for (;;) {
+          if (job) {
+            this.lastTickRanJob = true;
+            await this.processJobStep(job);
+          } else if (await this.processFanoutMem().catch((err) => {
+            console.error("fanout failed", String((err && err.message) || err));
+            return false;
+          })) {
+            // fan-out wave ran; loop to re-pick
+          } else {
+            if (readDue) {
+              await this.processReadMarks().catch((err) =>
+                console.error("read marks failed", String((err && err.message) || err)));
+            }
+            return;
+          }
+          if (Date.now() >= jobDeadline - 1_500) return;
+          const freshJobs = await this.listJobs();
+          const freshBaleDown = (await this.cachedKv("bale-down-until", 0))
+            > Date.now();
+          job = this.pickReadyJob(freshJobs, Date.now(), freshBaleDown);
+          if (!job && !this.fanoutQueue.length) return;
         }
       };
       await Promise.all([

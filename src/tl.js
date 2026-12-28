@@ -963,6 +963,61 @@ function parseUserObject(r, out) {
   r.skipObject();
 }
 
+// Minimal head of a message: id + peer + date only, body skipped via
+// the generic schema. Used by the 10s fast-detection getDialogs page,
+// where only each dialog's top-message date matters (baseline check);
+// the actual posts are fetched via getChannelDifference afterwards.
+function parseMessageHead(r) {
+  const start = r.off;
+  const ctor = r.peekCtor();
+  if (ctor !== 0x7600b9d3) { r.skipObject(); return null; }
+  r.u32();
+  const flags = r.i32();
+  const flags2 = r.i32();
+  const id = r.i32();
+  if (flags & (1 << 8)) parsePeer(r); // fromPeer
+  if (flags & (1 << 29)) r.i32(); // fromBoostsApplied
+  if (flags2 & (1 << 12)) r.string(); // fromRank
+  const peer = parsePeer(r);
+  if (flags & (1 << 28)) parsePeer(r); // savedPeer
+  if (flags & (1 << 2)) r.skipObject(); // fwdFrom
+  if (flags & (1 << 11)) r.i64(); // viaBotId
+  if (flags2 & 1) r.i64(); // viaBusinessBotId
+  if (flags2 & (1 << 19)) parsePeer(r); // guestchatViaFrom
+  if (flags & (1 << 3)) r.skipObject(); // replyTo header
+  const date = r.i32();
+  r.off = start;
+  r.skipObject(); // text/media/entities/etc: schema walk, no building
+  return { id, date, peerKind: peer.kind, peerId: peer.id };
+}
+
+// Light getDialogs page for fast detection: dialogs (peer + topMessage)
+// and message heads only; chats/users vectors are skipped whole.
+// A channel with new posts jumps to the top of the dialog list, so a
+// limit-10 page still surfaces it in the same check; burst posts are
+// then fetched in full via getChannelDifference pagination, and the
+// rotating sweep remains the safety net for anything off-page.
+export function parseDialogsHeads(data) {
+  const r = new Reader(data);
+  const ctor = r.u32();
+  if (ctor === 0xf0e3e596) return { count: r.i32(), dialogs: [], messages: [] };
+  if (ctor !== 0x2dfdd993 && ctor !== 0xd1747044) {
+    throw new Error(`unknown dialogs ${ctor.toString(16)}`);
+  }
+  const flags = r.i32();
+  const count = ctor === 0xd1747044 ? r.i32() : null;
+  const dialogs = [];
+  let n = r.vectorHeader();
+  for (let i = 0; i < n; i++) { const d = parseDialog(r); if (d) dialogs.push(d); }
+  if (flags & 1) r.skipVector(); // topics
+  const messages = [];
+  n = r.vectorHeader();
+  for (let i = 0; i < n; i++) { const m = parseMessageHead(r); if (m) messages.push(m); }
+  r.skipVector(); // chats
+  r.skipVector(); // users
+  return { count: count ?? dialogs.length, dialogs, messages };
+}
+
 export function parseDialogsPage(data) {
   const r = new Reader(data);
   const ctor = r.u32();

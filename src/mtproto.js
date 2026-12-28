@@ -629,8 +629,15 @@ export class MtConnection {
   }
   call(body, options = {}) {
     if (this.closed) return Promise.reject(this.failed || new Error("transport closed"));
-    let sendBody = body;
-    if (this.firstCall && this.apiId) sendBody = wrapInitConnection(body, this.apiId);
+    // No initConnection wrap on the first call: with an existing auth
+    // key Telegram already knows the layer for this key, so the first
+    // real RPC goes out directly (one less wrapped layer to build and
+    // parse per fresh connection, ~8640 monitor connections/day).
+    // If Telegram does demand initialization (CONNECTION_NOT_INITED),
+    // resend the same body wrapped once and remember for this
+    // connection. options.initConnection forces the wrap up front.
+    const wrap = this.apiId && (options.initConnection || this.needsInit);
+    const sendBody = wrap ? wrapInitConnection(body, this.apiId) : body;
     this.firstCall = false;
     return new Promise((resolve, reject) => {
       const entry = { body: sendBody, decode: options.decode || null, resolve, reject, attempt: 0, timer: null };
@@ -639,6 +646,13 @@ export class MtConnection {
         reject(new Error("telegram response timeout"));
       }, options.timeoutMs || 30000);
       this.sendEntry(entry).catch((e) => { clearTimeout(entry.timer); reject(e); });
+    }).catch((err) => {
+      if (!wrap && this.apiId && !this.closed
+          && /CONNECTION_NOT_INITED/i.test(String((err && err.message) || err))) {
+        this.needsInit = true;
+        return this.call(body, { ...options, initConnection: true });
+      }
+      throw err;
     });
   }
   close() {
