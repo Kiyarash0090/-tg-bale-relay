@@ -45,6 +45,25 @@ import {
   summaryText, replyLinkLine, fmtSize,
 } from "./features.js";
 
+
+// Fetch with a timeout whose timer is CANCELLED when the response
+// arrives. AbortSignal.timeout leaves its internal timer pending
+// for the full limit even after a fast response, and a pending
+// setTimeout blocks Durable Object hibernation -- so every Bale/TG
+// fetch billed up to 60s of idle duration and, with a 10s alarm
+// chain, the object effectively never slept (exact CF duration
+// ~150 GB-s/h idle, ~340 busy, vs ~20-30 for the checks alone).
+// Owning the AbortController lets us clearTimeout in finally.
+// The timer covers time-to-response; body streaming afterwards is
+// real pending I/O and legitimately keeps the object awake.
+export async function fetchWithTimeout(url, init = {}, timeoutMs = 60_000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctl.signal });
+  } finally { clearTimeout(timer); }
+}
+
 const BALE_API = "https://tapi.bale.ai";
 const TG_API = "https://api.telegram.org";
 // Telegram user ids allowed to command the relay bot, from the
@@ -986,13 +1005,13 @@ export class MtProtoState {
         durableObjectsStorageGroups(limit:100,filter:{datetime_geq:$start,datetime_lt:$end}){max{storedBytes}}
       }}}`;
     try {
-      const res = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+      const res = await fetchWithTimeout("https://api.cloudflare.com/client/v4/graphql", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`,
           "content-type": "application/json" },
         body: JSON.stringify({ query, variables: {
           acct, start: start.toISOString(), end: now.toISOString() } }),
-      });
+      }, 15_000);
       const body = await res.json().catch(() => null);
       const a = body && body.data && body.data.viewer
         && body.data.viewer.accounts && body.data.viewer.accounts[0];
@@ -1622,7 +1641,7 @@ export class MtProtoState {
         };
     let res;
     try {
-      res = await fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
+      res = await fetchWithTimeout(url, init, 60_000);
     } catch (cause) {
       const err = new Error(`bale ${method}: network ${String((cause && cause.message) || cause).slice(0, 120)}`);
       err.baleMethod = method; err.baleStatus = 0;
@@ -2409,7 +2428,7 @@ export class MtProtoState {
         };
     let res;
     try {
-      res = await fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
+      res = await fetchWithTimeout(url, init, 60_000);
     } catch (cause) {
       const err = new Error(`tg ${method}: network ${String((cause && cause.message) || cause).slice(0, 120)}`);
       err.tgMethod = method; err.tgStatus = 0;
@@ -2656,9 +2675,9 @@ export class MtProtoState {
     const isTg = direction === "tg2bale";
     const api = isTg ? TG_API : BALE_API;
     const token = isTg ? this.env.TG_BOT_TOKEN : this.env.BALE_BOT_TOKEN;
-    const infoRes = await fetch(
+    const infoRes = await fetchWithTimeout(
       `${api}/bot${token}/getFile?file_id=${encodeURIComponent(file.fileId)}`,
-      { signal: AbortSignal.timeout(30_000) });
+      {}, 30_000);
     const info = await infoRes.json().catch(() => ({}));
     if (!info.ok) {
       const err = new Error(`${isTg ? "tg" : "bale"} getFile: ${info.description || infoRes.status}`);
@@ -2668,8 +2687,8 @@ export class MtProtoState {
     }
     const path = info.result && info.result.file_path;
     if (!path) throw new Error("getFile returned no file_path");
-    const res = await fetch(`${api}/file/bot${token}/${path}`,
-      { signal: AbortSignal.timeout(120_000) });
+    const res = await fetchWithTimeout(`${api}/file/bot${token}/${path}`,
+      {}, 120_000);
     if (!res.ok) {
       const err = new Error(`bot file download: ${res.status}`);
       if (isTg) { err.tgMethod = "download"; err.tgStatus = res.status; }
@@ -7201,11 +7220,10 @@ export class MtProtoState {
     for (let hop = 0; hop <= 5; hop++) {
       const v = validateDirectUrl(current);
       if (!v.ok) throw new Error(`لینک مستقیم معتبر نیست (${v.error})`);
-      const res = await fetch(v.url, {
+      const res = await fetchWithTimeout(v.url, {
         ...init, redirect: "manual",
         headers: { "user-agent": "Mozilla/5.0", ...(init.headers || {}) },
-        signal: AbortSignal.timeout(60_000),
-      });
+      }, 60_000);
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         const loc = res.headers.get("location");
         await res.body?.cancel().catch(() => {});
@@ -7500,6 +7518,7 @@ export class MtProtoState {
   async tick() {
     if (this.busy) return;
     this.busy = true;
+    const tickStartedAt = Date.now();
     try {
       await this.loadQuotaCounter();
       await this.adoptLegacyFanoutJobs().catch((err) =>
@@ -7656,6 +7675,7 @@ export class MtProtoState {
           if (!job && !this.fanoutQueue.length) return;
         }
       };
+      const lanesStartedAt = Date.now();
       await Promise.all([
         relayPromise, balePollPromise,
         monitorStep ? monitorStep().catch((err) =>
@@ -7668,6 +7688,7 @@ export class MtProtoState {
               console.error("read marks failed", String((err && err.message) || err)))
           : Promise.resolve(),
       ]);
+      this.lastTickLanesMs = Date.now() - lanesStartedAt;
     } catch (err) {
       console.error("tick failed", String((err && err.message) || err));
     } finally {
@@ -7756,6 +7777,8 @@ export class MtProtoState {
         // ready to run immediately (prefetch/fan-out in flight is
         // guarded inside the helper).
         this.closeDownloadPoolIfIdle(after, now);
+        this.lastTickMs = Date.now() - tickStartedAt;
+        this.lastAlarmDelayMs = delay;
         await this.alarmAt(now + delay);
       } catch (err) {
         console.error("alarm reschedule failed", String((err && err.message) || err));
@@ -9039,6 +9062,18 @@ export class MtProtoState {
         .then((r) => r && { level: r.level, percent: r.percent,
           pinned: !!r.pinned, pinError: r.pinError || null }),
       pendingPosts: jobs.filter((j) => j.stage === "pending").length,
+      awake: {
+        lastTickMs: this.lastTickMs ?? null,
+        lastTickLanesMs: this.lastTickLanesMs ?? null,
+        lastAlarmDelayMs: this.lastAlarmDelayMs ?? null,
+        socketOpen: this.socketOpen, awakeActive: this.awakeActive,
+        monitorConnOpen: !!this.monitorConn,
+        downloadPoolOpen: !!this.dlPool,
+        balePollGapMs: this.balePollGapMs || null,
+        balePollFast: Date.now() < (this.balePollFastUntil || 0),
+        lastBalePollAt: this.lastBalePoll
+          ? new Date(this.lastBalePoll).toISOString() : null,
+      },
       lastTgUpdate,
       lastRelayDelivery: lastRelay && {
         at: new Date(lastRelay.at).toISOString(),
