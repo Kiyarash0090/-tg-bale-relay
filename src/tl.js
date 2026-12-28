@@ -4,11 +4,67 @@
 
 import { TL_SCHEMA } from "./tl-schema.js";
 
+// Shared codecs: a fresh TextEncoder/TextDecoder per string field was
+// pure allocation churn in message parsing/encoding hot paths.
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+const PAD = new Uint8Array(3); // zero padding for TL bytes fields (<=3)
+
+// Precompiled schema layouts. Spec grammar: "#" flag word, optional
+// "v"/"V" vector prefix, one field code, optional "?<flagsField>.<bit>"
+// condition. Compiling once at module load means skipping an object
+// walks a flat descriptor array instead of re-scanning the spec string
+// character by character (with string concatenation for the condition)
+// on every object of every difference/dialogs page.
+function compileSpec(spec) {
+  const fields = [];
+  let flagSlots = 0;
+  let fieldIndex = 0;
+  let i = 0;
+  while (i < spec.length) {
+    const ch = spec[i];
+    if (ch === "#") {
+      fields.push({ flag: fieldIndex });
+      if (fieldIndex + 1 > flagSlots) flagSlots = fieldIndex + 1;
+      fieldIndex++; i++; continue;
+    }
+    let vector = 0; // 0 none, 1 boxed vector, 2 bare vector
+    if (ch === "v" || ch === "V") { vector = ch === "v" ? 1 : 2; i++; }
+    const code = spec[i]; i++;
+    let condFlag = -1;
+    let condMask = 0;
+    if (spec[i] === "?") {
+      i++;
+      let ff = 0;
+      while (spec[i] !== ".") { ff = ff * 10 + (spec.charCodeAt(i) - 48); i++; }
+      i++;
+      let bit = 0;
+      while (i < spec.length && spec[i] >= "0" && spec[i] <= "9") {
+        bit = bit * 10 + (spec.charCodeAt(i) - 48); i++;
+      }
+      condFlag = ff;
+      condMask = 1 << bit;
+    }
+    fieldIndex++;
+    fields.push({ code, vector, condFlag, condMask });
+  }
+  return { spec, fields, flagSlots };
+}
 const SCHEMA = new Map();
 for (const entry of TL_SCHEMA.split(";")) {
   if (!entry) continue;
   const i = entry.indexOf(":");
-  SCHEMA.set(parseInt(entry.slice(0, i), 16), entry.slice(i + 1));
+  SCHEMA.set(parseInt(entry.slice(0, i), 16), compileSpec(entry.slice(i + 1)));
+}
+// Cache for skipFields(specString) callers outside the schema map.
+const SPEC_CACHE = new Map();
+function compiledSpec(spec) {
+  let compiled = SPEC_CACHE.get(spec);
+  if (!compiled) {
+    compiled = compileSpec(spec);
+    SPEC_CACHE.set(spec, compiled);
+  }
+  return compiled;
 }
 
 export class Reader {
@@ -32,7 +88,18 @@ export class Reader {
     this.off += head + len + ((4 - ((head + len) % 4)) % 4);
     return out;
   }
-  string() { return new TextDecoder().decode(this.bytes()); }
+  // Advance past a bytes/string field without materializing it:
+  // discarded fields (post author, rank, language, ...) were being
+  // UTF-8 decoded just to throw the string away.
+  skipBytes() {
+    const first = this.data[this.off];
+    const head = first === 254 ? 4 : 1;
+    const len = first === 254
+      ? this.data[this.off + 1] | (this.data[this.off + 2] << 8) | (this.data[this.off + 3] << 16)
+      : first;
+    this.off += head + len + ((4 - ((head + len) % 4)) % 4);
+  }
+  string() { return TEXT_DECODER.decode(this.bytes()); }
   bool() { return this.u32() === 0x997275b5; }
   vectorHeader(bare = false) {
     if (!bare) {
@@ -47,7 +114,7 @@ export class Reader {
     switch (code) {
       case "i": this.off += 4; break;
       case "l": case "d": this.off += 8; break;
-      case "s": case "b": this.bytes(); break;
+      case "s": case "b": this.skipBytes(); break;
       case "B": this.off += 4; break;
       case "x": this.off += 16; break;
       case "y": this.off += 32; break;
@@ -61,37 +128,23 @@ export class Reader {
     this.skipFieldsFromCtor(ctor);
   }
   skipFieldsFromCtor(ctor) {
-    const spec = SCHEMA.get(ctor);
-    if (spec === undefined) throw new Error(`unknown tl constructor ${ctor.toString(16)}`);
-    this.skipFields(spec);
+    const compiled = SCHEMA.get(ctor);
+    if (compiled === undefined) throw new Error(`unknown tl constructor ${ctor.toString(16)}`);
+    this.skipFields(compiled);
   }
+  // Accepts a precompiled layout (schema path) or a raw spec string.
   skipFields(spec) {
-    const flags = [];
-    let fieldIndex = 0;
-    let i = 0;
-    while (i < spec.length) {
-      const ch = spec[i];
-      if (ch === "#") { flags[fieldIndex] = this.i32(); fieldIndex++; i++; continue; }
-      let vector = 0; // 0 none, 1 boxed vector, 2 bare vector
-      if (ch === "v" || ch === "V") { vector = ch === "v" ? 1 : 2; i++; }
-      const code = spec[i]; i++;
-      let present = true;
-      if (spec[i] === "?") {
-        i++;
-        let ff = "";
-        while (spec[i] !== ".") ff += spec[i++];
-        i++;
-        let bit = "";
-        while (i < spec.length && spec[i] >= "0" && spec[i] <= "9") bit += spec[i++];
-        present = Boolean((flags[Number(ff)] || 0) & (1 << Number(bit)));
-      }
-      fieldIndex++;
-      if (!present) continue;
-      if (vector) {
-        const n = this.vectorHeader(vector === 2);
-        for (let k = 0; k < n; k++) this.skipField(code);
+    const compiled = typeof spec === "string" ? compiledSpec(spec) : spec;
+    const flags = compiled.flagSlots ? new Array(compiled.flagSlots) : null;
+    for (const field of compiled.fields) {
+      if (field.flag !== undefined) { flags[field.flag] = this.i32(); continue; }
+      if (field.condFlag >= 0
+          && !((flags[field.condFlag] || 0) & field.condMask)) continue;
+      if (field.vector) {
+        const n = this.vectorHeader(field.vector === 2);
+        for (let k = 0; k < n; k++) this.skipField(field.code);
       } else {
-        this.skipField(code);
+        this.skipField(field.code);
       }
     }
   }
@@ -111,10 +164,11 @@ export class Writer {
     const head = data.length <= 253 ? new Uint8Array([data.length])
       : new Uint8Array([254, data.length & 0xff, (data.length >>> 8) & 0xff, (data.length >>> 16) & 0xff]);
     const pad = (4 - ((head.length + data.length) % 4)) % 4;
-    this.parts.push(head, data, new Uint8Array(pad));
+    if (pad) this.parts.push(head, data, PAD.subarray(0, pad));
+    else this.parts.push(head, data);
     return this;
   }
-  string(s) { return this.bytes(new TextEncoder().encode(s)); }
+  string(s) { return this.bytes(TEXT_ENCODER.encode(s)); }
   result() {
     let len = 0;
     for (const p of this.parts) len += p.length;
@@ -239,8 +293,12 @@ function parsePhoto(r) {
   for (let i = 0; i < n; i++) sizes.push(parsePhotoSize(r));
   if (flags & 2) { const m = r.vectorHeader(); for (let i = 0; i < m; i++) r.skipObject(); }
   const dcId = r.i32();
-  const usable = sizes.filter((s) => !s.stripped && s.size > 0)
-    .sort((a, b) => b.size - a.size)[0];
+  // Largest usable size (earliest wins ties, as the stable sort did)
+  // without filter/sort allocations per photo.
+  let usable = null;
+  for (const s of sizes) {
+    if (!s.stripped && s.size > 0 && (!usable || s.size > usable.size)) usable = s;
+  }
   if (!usable) return null;
   return {
     kind: "photo", dcId, size: usable.size, w: usable.w, h: usable.h,
@@ -287,14 +345,14 @@ export function parseDocument(r) {
       doc.duration = r.f64(); doc.w = r.i32(); doc.h = r.i32();
       if (af & 4) r.i32();
       if (af & 16) r.f64();
-      if (af & 32) r.string();
+      if (af & 32) r.skipBytes(); // video_codec, discarded
     } else if (a === 0x9852f9c6) {
       r.u32(); const af = r.i32();
       doc.voice = Boolean(af & 1024);
       doc.duration = r.i32();
       if (af & 1) doc.title = r.string();
       if (af & 2) doc.performer = r.string();
-      if (af & 4) r.bytes();
+      if (af & 4) r.skipBytes(); // waveform, discarded
     } else if (a === 0x6c37c15c) { r.u32(); doc.w = r.i32(); doc.h = r.i32(); }
     else if (a === 0x6319d612) { // documentAttributeSticker
       r.u32(); const af = r.i32();
@@ -361,8 +419,9 @@ function parseGeoPoint(r) {
 // layout so any svo constructor in this position is consumed correctly.
 function parseTextWithEntities(r) {
   const ctor = r.u32();
-  if (SCHEMA.get(ctor) !== "svo") {
-    if (SCHEMA.has(ctor)) { r.skipFieldsFromCtor(ctor); return { text: "", entities: [] }; }
+  const compiled = SCHEMA.get(ctor);
+  if (!compiled || compiled.spec !== "svo") {
+    if (compiled) { r.skipFields(compiled); return { text: "", entities: [] }; }
     throw new Error(`unknown textWithEntities ${ctor.toString(16)}`);
   }
   const text = r.string();
@@ -418,7 +477,7 @@ function parsePollMedia(r) {
   if (pf & (1 << 5)) r.i32(); // close_date
   if (pf & (1 << 12)) { // countries_iso2
     const n = r.vectorHeader();
-    for (let i = 0; i < n; i++) r.string();
+    for (let i = 0; i < n; i++) r.skipBytes(); // countries_iso2, discarded
   }
   r.i64(); // hash
 
@@ -605,7 +664,7 @@ function parseEntity(r) {
     return { kind: "textUrl", offset, length, url };
   }
   if (ctor === 0x73924be0) { // messageEntityPre
-    const offset = r.i32(), length = r.i32(); r.string(); // language
+    const offset = r.i32(), length = r.i32(); r.skipBytes(); // language
     return { kind: "pre", offset, length };
   }
   if (ctor === 0xdc7b1140) { // messageEntityMentionName
@@ -686,7 +745,7 @@ export function parseMessageReplyHeader(r) {
   const quoteEntities = (flags & (1 << 7)) ? parseEntities(r) : [];
   const quoteOffset = (flags & (1 << 10)) ? r.i32() : null;
   const todoItemId = (flags & (1 << 11)) ? r.i32() : null;
-  if (flags & (1 << 12)) r.bytes(); // poll_option
+  if (flags & (1 << 12)) r.skipBytes(); // poll_option
   if (flags & (1 << 14)) r.skipVector(); // quote_rich
   return {
     kind: "message",
@@ -720,7 +779,7 @@ export function parseMessage(r) {
   const id = r.i32();
   const fromPeer = (flags & (1 << 8)) ? parsePeer(r) : null;
   if (flags & (1 << 29)) r.i32(); // fromBoostsApplied
-  if (flags2 & (1 << 12)) r.string(); // fromRank
+  if (flags2 & (1 << 12)) r.skipBytes(); // fromRank
   const peer = parsePeer(r);
   const savedPeer = (flags & (1 << 28)) ? parsePeer(r) : null;
   if (flags & (1 << 2)) r.skipObject(); // fwdFrom
@@ -738,7 +797,7 @@ export function parseMessage(r) {
   if (flags & (1 << 10)) { r.i32(); r.i32(); } // views, forwards
   if (flags & (1 << 23)) r.skipObject(); // replies
   if (flags & (1 << 15)) r.i32(); // editDate
-  if (flags & (1 << 16)) r.string(); // postAuthor
+  if (flags & (1 << 16)) r.skipBytes(); // postAuthor
   let groupedId = null;
   if (flags & (1 << 17)) groupedId = r.i64().toString();
   if (flags & (1 << 20)) r.skipObject(); // reactions
@@ -751,7 +810,7 @@ export function parseMessage(r) {
   if (flags2 & 64) r.i64(); // paidMessageStars
   if (flags2 & 128) r.skipObject(); // suggestedPost
   if (flags2 & 1024) r.i32(); // scheduleRepeatPeriod
-  if (flags2 & 2048) r.string(); // summaryFromLanguage
+  if (flags2 & 2048) r.skipBytes(); // summaryFromLanguage
   if (flags2 & 8192) r.skipObject(); // richMessage
   return {
     id, date, text, entities, peerKind: peer.kind, peerId: peer.id, peer,
@@ -784,7 +843,9 @@ function parseUpdatesVector(r, out) {
       r.u32();
       const msg = parseMessage(r);
       const pts = r.i32(); const ptsCount = r.i32();
-      if (msg) out.push({ ...msg, pts, ptsCount });
+      // msg is freshly built by parseMessage; stamp pts in place
+      // instead of spread-copying the whole message object.
+      if (msg) { msg.pts = pts; msg.ptsCount = ptsCount; out.push(msg); }
     } else {
       r.skipObject(); // edits/deletes/reads/etc: not forwarded
     }
@@ -955,7 +1016,7 @@ function parseMessageHead(r) {
   const id = r.i32();
   if (flags & (1 << 8)) parsePeer(r); // fromPeer
   if (flags & (1 << 29)) r.i32(); // fromBoostsApplied
-  if (flags2 & (1 << 12)) r.string(); // fromRank
+  if (flags2 & (1 << 12)) r.skipBytes(); // fromRank
   const peer = parsePeer(r);
   if (flags & (1 << 28)) parsePeer(r); // savedPeer
   if (flags & (1 << 2)) r.skipObject(); // fwdFrom
@@ -1517,7 +1578,8 @@ function parseUpdateObject(r, acc) {
     const msg = parseMessage(r);
     const pts = r.i32(); const ptsCount = r.i32();
     if (msg) {
-      acc.messages.push({ ...msg, pts, ptsCount });
+      msg.pts = pts; msg.ptsCount = ptsCount;
+      acc.messages.push(msg);
       if ((ctor === 0x1f2b0afd || ctor === 0x62ba04d9) &&
           acc.messageId == null) acc.messageId = msg.id;
     }

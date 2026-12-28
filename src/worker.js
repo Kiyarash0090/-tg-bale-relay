@@ -669,11 +669,41 @@ export class MtProtoState {
     this.lastBaleWebhookAt = 0; this.balePollFastUntil = 0;
     this.channelsPersistAt = 0;
     this.sql = ctx.storage.sql;
-    this.sqlExec(`CREATE TABLE IF NOT EXISTS chunks (
-      job TEXT NOT NULL, file INTEGER NOT NULL, idx INTEGER NOT NULL,
-      data BLOB NOT NULL, PRIMARY KEY (job, file, idx))`);
-    this.sqlExec(`CREATE TABLE IF NOT EXISTS seen (
-      k TEXT PRIMARY KEY, ts INTEGER NOT NULL)`);
+    this.ensureWithoutRowidTables();
+  }
+
+  // WITHOUT ROWID: chunks/seen have composite/text primary keys;
+  // a rowid table would also maintain a separate PK index, doubling
+  // internal writes. Migration is one transaction (atomic: either
+  // the old tables remain untouched or the new ones are complete),
+  // runs once, and preserves every queued chunk/seen row. Rollback
+  // is simply redeploying the previous code: it reads the same
+  // columns and CREATE TABLE IF NOT EXISTS is a no-op.
+  ensureWithoutRowidTables() {
+    const defs = {
+      chunks: "job TEXT NOT NULL, file INTEGER NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (job, file, idx)",
+      seen: "k TEXT PRIMARY KEY, ts INTEGER NOT NULL",
+    };
+    for (const [table, cols] of Object.entries(defs)) {
+      let existing = null;
+      for (const r of this.sql.exec(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", table)) {
+        existing = r.sql;
+      }
+      if (!existing) {
+        this.sql.exec(`CREATE TABLE ${table} (${cols}) WITHOUT ROWID`);
+      } else if (!/WITHOUT ROWID/i.test(existing)) {
+        const migrate = () => {
+          this.sql.exec(`CREATE TABLE ${table}_wr (${cols}) WITHOUT ROWID`);
+          this.sql.exec(`INSERT INTO ${table}_wr SELECT * FROM ${table}`);
+          this.sql.exec(`DROP TABLE ${table}`);
+          this.sql.exec(`ALTER TABLE ${table}_wr RENAME TO ${table}`);
+        };
+        if (this.ctx.storage.transactionSync) {
+          this.ctx.storage.transactionSync(migrate);
+        } else migrate();
+      }
+    }
   }
 
   // ---------- storage helpers ----------
@@ -894,8 +924,8 @@ export class MtProtoState {
     this.storedBytesAt = Date.now();
     return this.storedBytesMem;
   }
-  async limitsStatus(exact = null) {
-    const q = await this.quotaStatus();
+  async limitsStatus(exact = null, quota = null) {
+    const q = quota || await this.quotaStatus();
     return buildLimits({ writes: q.writesToday, metrics: q.metrics,
       storedBytes: await this.storedBytesCached(), exact });
   }
@@ -964,7 +994,9 @@ export class MtProtoState {
     const quota = q || await this.loadQuotaCounter();
     const level = quotaRescueLevel(quota.count);
     this.quotaRescueLevelMem = level;
+    if (!level && this.quotaRescueStateKnown === false) return level;
     let state = await this.cachedKv("quota-rescue", null);
+    this.quotaRescueStateKnown = !!state;
     if (state && state.day !== quota.day) {
       await this.endQuotaRescue(state, quota);
       state = null;
@@ -1067,10 +1099,12 @@ export class MtProtoState {
   // Hot-path KV reads served from memory after first load; put/del
   // keep the cache coherent, restart reloads from storage.
   async cachedKv(key, fallback) {
-    if (this.kvMem.has(key)) return structuredClone(this.kvMem.get(key));
+    const clone = (v) => (v === null || typeof v !== "object"
+      || (Array.isArray(v) && !v.length)) ? v : structuredClone(v);
+    if (this.kvMem.has(key)) return clone(this.kvMem.get(key));
     const v = await this.get(key, fallback);
-    this.kvMem.set(key, structuredClone(v));
-    return structuredClone(v);
+    this.kvMem.set(key, clone(v));
+    return clone(v);
   }
   async readPending() {
     if (!this.readPendingMem) {
@@ -1126,13 +1160,33 @@ export class MtProtoState {
       await this.put("settings", settings);
     } else this.settingsDirty = true;
   }
+  channelsStructuralSig(channels) {
+    return JSON.stringify((channels || []).map((c) => {
+      const { pts, lastAcceptedId, lastDeliveredId, ...rest } = c;
+      return rest;
+    }));
+  }
   async saveChannels(channels, force = false) {
     this.channelsMem = channels;
-    if (force || Date.now() - (this.channelsPersistAt || 0) > SETTINGS_FLUSH_MS) {
+    const sig = this.channelsStructuralSig(channels);
+    const structural = sig !== this.channelsPersistedSig;
+    if (force || structural) {
       this.channelsPersistAt = Date.now();
       this.channelsDirty = false;
+      this.channelsPersistedSig = sig;
       await this.put("channels", channels);
     } else this.channelsDirty = true;
+  }
+  async flushChannelsVolatile() {
+    if (!this.channelsMem) return;
+    const volatile = {};
+    for (const c of this.channelsMem) {
+      volatile[String(c.id)] = [c.pts || 0, c.lastAcceptedId || 0,
+        c.lastDeliveredId || 0];
+    }
+    this.channelsPersistAt = Date.now();
+    this.channelsDirty = false;
+    await this.put("channels-volatile", volatile);
   }
   async flushBatchedState(force = false) {
     const now = Date.now();
@@ -1142,7 +1196,7 @@ export class MtProtoState {
     }
     if (this.channelsDirty && this.channelsMem
         && (force || now - (this.channelsPersistAt || 0) > SETTINGS_FLUSH_MS)) {
-      await this.saveChannels(this.channelsMem, true);
+      await this.flushChannelsVolatile();
     }
     if (this.lastDeliveryDirty && this.lastDeliveryMem
         && (force || now - (this.lastDeliveryPersistAt || 0) > CACHE_FLUSH_MS)) {
@@ -1262,8 +1316,18 @@ export class MtProtoState {
   zipEnabled(c) { return !!(c && c.zipConfigured && c.zip !== false); }
   async channels() {
     if (this.channelsMem) return this.channelsMem;
-    const channels = await this.get("channels", []);
+    const [channels, volatile] = await Promise.all([
+      this.get("channels", []), this.get("channels-volatile", {})]);
+    for (const c of channels) {
+      const v = volatile[String(c.id)];
+      if (v) {
+        c.pts = Math.max(c.pts || 0, v[0] || 0);
+        c.lastAcceptedId = Math.max(c.lastAcceptedId || 0, v[1] || 0);
+        c.lastDeliveredId = Math.max(c.lastDeliveredId || 0, v[2] || 0);
+      }
+    }
     this.channelsMem = channels;
+    this.channelsPersistedSig = this.channelsStructuralSig(channels);
     return channels;
   }
   // Refresh registry from Telegram dialogs so channels joined after the
@@ -1624,11 +1688,14 @@ export class MtProtoState {
       : result[field];
     if (!media || !media.file_id) return;
     const cache = await this.baleFileCache();
+    if (this.fileCacheCount === undefined) {
+      this.fileCacheCount = Object.keys(cache).length;
+    }
+    if (!cache[key]) this.fileCacheCount++;
     cache[key] = { fileId: media.file_id, method, field, at: Date.now() };
-    const keys = Object.keys(cache);
-    if (keys.length > 500) {
-      keys.sort((a, b) => (cache[a].at || 0) - (cache[b].at || 0));
-      for (const k of keys.slice(0, keys.length - 500)) delete cache[k];
+    while (this.fileCacheCount > 500) {
+      for (const k in cache) { delete cache[k]; break; }
+      this.fileCacheCount--;
     }
     this.fileCacheDirty = true;
   }
@@ -1740,8 +1807,7 @@ export class MtProtoState {
     // Exact ids only: maxId is a watermark, NOT proof every earlier
     // post was delivered (a missed post below a later delivery must
     // stay recoverable, never silently treated as delivered).
-    if (map && (map.ids || []).includes(Number(msgId))) return true;
-    return !!(await this.get(`delivered:${channelId}:${msgId}`, null));
+    return !!(map && (map.ids || []).includes(Number(msgId)));
   }
   // Send any caption overflow text, then finish. Returns true when the
   // job is fully delivered and deleted.
@@ -1843,12 +1909,11 @@ export class MtProtoState {
     if (total > ALBUM_MEMORY_CAP) return null;
     if (!job._albumSharedPromise) {
       job._albumSharedPromise = (async () => {
-        const buffers = [];
-        for (let i = 0; i < tgFiles.length; i++) {
-          buffers.push(await this.downloadRange(pseudo, i, 0, tgFiles[i].size));
-        }
-        console.log("fanout album downloaded once for recipients",
-          tgFiles.length, "items", total, "bytes");
+        const settled = await mapParallel(tgFiles, 4,
+          (f, i) => this.downloadRange(pseudo, i, 0, f.size));
+        const failed = settled.find((r) => r.status === "rejected");
+        if (failed) throw failed.reason;
+        const buffers = settled.map((r) => r.value);
         return buffers;
       })().catch((err) => {
         job._albumSharedPromise = null;
@@ -1877,7 +1942,7 @@ export class MtProtoState {
         err.baleMethod = "sendMediaGroup"; err.baleStatus = 502;
         throw err;
       }
-      r.resultIds = [...(r.resultIds || []), ...ids];
+      (r.resultIds ||= []).push(...ids);
       sentCount += ids.length;
       r.next += ids.length;
       return ids.length >= chunkLen;
@@ -1998,7 +2063,7 @@ export class MtProtoState {
               message_id: sourceId,
             });
             if (result && result.message_id !== undefined) {
-              r.resultIds = [...(r.resultIds || []), result.message_id];
+              (r.resultIds ||= []).push(result.message_id);
             }
           } catch (err) {
             if (/message not found|message_id_invalid/i
@@ -2088,8 +2153,6 @@ export class MtProtoState {
         ...pending.map((r) => Math.max(r.readyAt || 0, Date.now() + 100)));
       return false;
     }
-    console.log("fanout done (memory-only)", job.channelId,
-      recipients.map((r) => `${r.id}:${r.status}`).join(","));
     return true;
   }
   // channels.readHistory for delivered posts: batched (coalesce
@@ -2118,8 +2181,7 @@ export class MtProtoState {
             if (pending[channelId] && pending[channelId].maxId <= v.maxId) {
               delete pending[channelId];
             }
-            console.log("channel marked read", channelId, "max_id", v.maxId);
-          } catch (err) {
+                } catch (err) {
             v.attempts = (v.attempts || 0) + 1;
             v.readyAt = Date.now() + Math.min(600_000, 30_000 * 2 ** Math.min(v.attempts, 5));
             console.error("readHistory failed", channelId,
@@ -2184,7 +2246,6 @@ export class MtProtoState {
     });
     const msgIds = (rec && rec.msgIds) || [Number(msgId)];
     for (const m of msgIds) {
-      await this.del(`delivered:${channelId}:${m}`);
       this.markSeen(channelId, m); // tombstone: never re-forward
     }
     await this.del(key);
@@ -2293,25 +2354,28 @@ export class MtProtoState {
     if (destMsgId === undefined || destMsgId === null) return;
     const reverse = direction === "tg2bale" ? "bale2tg" : "tg2bale";
     const links = await this.relayLinks();
+    if (this.relayLinksCount === undefined) {
+      this.relayLinksCount = Object.keys(links).length;
+    }
+    for (const k of [`${direction}:${srcChat}:${srcMsgId}:${destChat}`,
+      `${reverse}:${destChat}:${destMsgId}:${srcChat}`]) {
+      if (!links[k]) this.relayLinksCount++;
+    }
     links[`${direction}:${srcChat}:${srcMsgId}:${destChat}`] = String(destMsgId);
     links[`${reverse}:${destChat}:${destMsgId}:${srcChat}`] = String(srcMsgId);
-    const keys = Object.keys(links);
-    if (keys.length > 2000) {
-      for (const k of keys.slice(0, keys.length - 2000)) delete links[k];
+    while (this.relayLinksCount > 2000) {
+      for (const k in links) { delete links[k]; break; }
+      this.relayLinksCount--;
     }
     this.relayLinksDirty = true;
   }
   async relayReplyTarget(direction, srcChat, repliedMsgId, destChat) {
     if (!repliedMsgId) return null;
     const links = await this.relayLinks();
-    const direct = links[`${direction}:${srcChat}:${repliedMsgId}:${destChat}`]
-      || await this.get(
-        `relay-link:${direction}:${srcChat}:${repliedMsgId}:${destChat}`, null);
+    const direct = links[`${direction}:${srcChat}:${repliedMsgId}:${destChat}`];
     if (direct) return Number(direct);
     const reverse = direction === "tg2bale" ? "bale2tg" : "tg2bale";
-    const origin = links[`${reverse}:${destChat}:${repliedMsgId}:${srcChat}`]
-      || await this.get(
-        `relay-link:${reverse}:${destChat}:${repliedMsgId}:${srcChat}`, null);
+    const origin = links[`${reverse}:${destChat}:${repliedMsgId}:${srcChat}`];
     return origin ? Number(origin) : null;
   }
 
@@ -2378,8 +2442,6 @@ export class MtProtoState {
       if (hits) { job.baleCache = hits; job.stage = "relay-upload"; }
     }
     const enqueued = await this.enqueue(job);
-    console.log("relay enqueued", direction, route.id,
-      fresh.map((m) => m.message_id).join(","), "media", mediaItems.length);
     // Realtime lane: attempt delivery NOW, inside the webhook/poll
     // invocation that received the message, instead of waiting for an
     // alarm tick that may be queued behind monitor sweeps and channel
@@ -2400,14 +2462,16 @@ export class MtProtoState {
   // stages until it is delivered, parked, or scheduled for retry.
   async processRelayNow(job) {
     for (let i = 0; i < 6; i++) {
-      const cur = await this.get(`job:${job.id}`, null);
+      const cur = this.jobsMem ? this.jobsMem.get(job.id) || null
+        : await this.get(`job:${job.id}`, null);
       if (!cur) return true; // delivered or parked
       if ((cur.readyAt || 0) > Date.now()) break; // retry scheduled
       if (cur.direction === "tg2bale" && cur.stage === "relay-upload"
           && (await this.get("bale-down-until", 0)) > Date.now()) break;
       await this.processJobStep(cur);
     }
-    const left = await this.get(`job:${job.id}`, null);
+    const left = this.jobsMem ? this.jobsMem.get(job.id) || null
+      : await this.get(`job:${job.id}`, null);
     if (left) await this.alarmAt(Date.now() + 100).catch(() => {});
     return !left;
   }
@@ -2460,6 +2524,7 @@ export class MtProtoState {
     if (!this.relayAlbumMem) {
       this.relayAlbumMem = new Map(await this.listKv({ prefix: "relay-album:" }));
     }
+    if (!this.relayAlbumMem.size) return false;
     const map = new Map(this.relayAlbumMem);
     const now = Date.now();
     let flushed = false;
@@ -3356,11 +3421,16 @@ export class MtProtoState {
     if (typeof updateId !== "number") return true;
     // Floor = highest id handled before claim-based dedupe existed;
     // anything at/below it was already processed by the old scheme.
-    let floor = await this.get(`upd-floor:${platform}`, null);
-    if (floor === null) {
-      floor = await this.get(platform === "bale"
-        ? "bale-last-update-id" : "tg-bot-last-update-id", 0);
-      await this.put(`upd-floor:${platform}`, floor);
+    if (!this.updFloorMem) this.updFloorMem = {};
+    let floor = this.updFloorMem[platform];
+    if (floor === undefined) {
+      floor = await this.get(`upd-floor:${platform}`, null);
+      if (floor === null) {
+        floor = await this.get(platform === "bale"
+          ? "bale-last-update-id" : "tg-bot-last-update-id", 0);
+        await this.put(`upd-floor:${platform}`, floor);
+      }
+      this.updFloorMem[platform] = floor;
     }
     if (updateId <= floor) return false;
     return this.claimOnce(`upd:${platform}:${updateId}`);
@@ -4322,7 +4392,10 @@ export class MtProtoState {
         job.spannedZip = true;
         job.mode = "zip";
       }
-      if (job.mode === "zip") { job.docFallback = ZIP_PASSWORD_FB; job.encDownload = true; }
+      if (job.mode === "zip") {
+        job.docFallback = ZIP_PASSWORD_FB; job.encDownload = true;
+        job.zipStream = true;
+      }
       job.partCountEstimate = job.spannedZip
         ? this.zipSegments(job, { spanned: true }).dataDisks
         : Math.max(1, Math.ceil(size / PART));
@@ -4435,7 +4508,10 @@ export class MtProtoState {
     // Every zip is password-protected from the first attempt.
     // Encrypt DURING download: only encrypted rows are stored, no
     // raw copy + second encrypt pass (see initEncFile).
-    if (job.mode === "zip") { job.docFallback = ZIP_PASSWORD_FB; job.encDownload = true; }
+    if (job.mode === "zip") {
+      job.docFallback = ZIP_PASSWORD_FB; job.encDownload = true;
+      job.zipStream = files.every((f) => f.location || f.cached);
+    }
     // Multi-part files ask the owner first (channel/saved/group
     // monitored posts only; manual/direct links are user-initiated).
     job.partCountEstimate = job.isAlbum
@@ -4484,9 +4560,10 @@ export class MtProtoState {
     }
     // Small doc album downloads its files in parallel (download
     // stage) instead of streaming them one-by-one at upload time.
-    const streamable = files.length && !job.baleCache && !job.forceEncrypted
+    const streamable = files.length && !job.baleCache
       && !isSmallDocAlbumJob(job)
-      && ["direct", "sticker"].includes(job.mode)
+      && (["direct", "sticker"].includes(job.mode)
+        || (job.mode === "zip" && job.zipStream))
       && files.every((f) => f.location || f.cached);
     job.stage = !files.length || job.baleCache ? "upload"
       : streamable ? "stream" : "download";
@@ -4722,7 +4799,7 @@ export class MtProtoState {
           if (data.length < limit) break;
         }
         this.storeDownloadPieces(job, i, 0, pieces);
-        f.crc = crcUpdatePieces(0, pieces);
+        if (!this.encActive(job)) f.crc = crcUpdatePieces(0, pieces);
         f.downloaded = offset; f.size = offset; f.done = true;
       });
       const failed = results.find((r) => r.status === "rejected");
@@ -4768,7 +4845,9 @@ export class MtProtoState {
       // Row-granular store + CRC over pieces: no joined copy.
       // Zip jobs encrypt here, during download (encrypted rows only).
       this.storeDownloadPieces(job, dlBufFileIdx, off, dlBuf);
-      file.crc = crcUpdatePieces(file.crc || 0, dlBuf);
+      if (!this.encActive(job)) {
+        file.crc = crcUpdatePieces(file.crc || 0, dlBuf);
+      }
       off += dlBufBytes;
       file.downloaded = off;
       dlBuf = []; dlBufBytes = 0;
@@ -4793,8 +4872,10 @@ export class MtProtoState {
         await this.initEncFile(job, job.fileIdx);
         if (this.encActive(job)) {
           this.storeDownloadPieces(job, job.fileIdx, 0, [data]);
-        } else this.storeChunk(job, job.fileIdx, 0, data);
-        file.crc = crcUpdate(0, data);
+        } else {
+          this.storeChunk(job, job.fileIdx, 0, data);
+          file.crc = crcUpdate(0, data);
+        }
         file.downloaded = data.length;
         file.size = data.length;
         file.done = true;
@@ -4982,25 +5063,28 @@ export class MtProtoState {
     await this.saveJob(job, true);
   }
   encryptPieces(job, i, pieces) {
+    // One pass: CRC32 + ZipCrypto merged, encrypted in place (the
+    // download buffers are not reused afterwards), so no second
+    // CRC pass and no output copy.
     const file = job.files[i];
     const keys = file.encKeys;
-    const step = (c) => {
-      keys[0] = (CRC_TABLE[(keys[0] ^ c) & 0xff] ^ (keys[0] >>> 8)) >>> 0;
-      keys[1] = (keys[1] + (keys[0] & 0xff)) >>> 0;
-      keys[1] = (Math.imul(keys[1], 134775813) + 1) >>> 0;
-      keys[2] = (CRC_TABLE[(keys[2] ^ (keys[1] >>> 24)) & 0xff]
-        ^ (keys[2] >>> 8)) >>> 0;
-    };
-    return pieces.map((data) => {
-      const enc = new Uint8Array(data.length);
+    let c = (file.crc || 0) ^ 0xffffffff;
+    for (const data of pieces) {
       for (let j = 0; j < data.length; j++) {
+        const plain = data[j];
+        c = CRC_TABLE[(c ^ plain) & 0xff] ^ (c >>> 8);
         const t = (keys[2] | 2) >>> 0;
-        const k = ((Math.imul(t, t ^ 1) >>> 8) & 0xff);
-        enc[j] = data[j] ^ k;
-        step(data[j]);
+        data[j] = plain ^ ((Math.imul(t, t ^ 1) >>> 8) & 0xff);
+        keys[0] = (CRC_TABLE[(keys[0] ^ plain) & 0xff]
+          ^ (keys[0] >>> 8)) >>> 0;
+        keys[1] = (Math.imul((keys[1] + (keys[0] & 0xff)) >>> 0,
+          134775813) + 1) >>> 0;
+        keys[2] = (CRC_TABLE[(keys[2] ^ (keys[1] >>> 24)) & 0xff]
+          ^ (keys[2] >>> 8)) >>> 0;
       }
-      return enc;
-    });
+    }
+    file.crc = (c ^ 0xffffffff) >>> 0;
+    return pieces;
   }
   storeDownloadPieces(job, i, offset, pieces) {
     if (this.encActive(job)) {
@@ -5087,6 +5171,14 @@ export class MtProtoState {
   }
 
   zipSegments(job, opts = {}) {
+    const cacheKey = job.id || "";
+    const sig = [opts.spanned ? 1 : 0, job.encDownload ? 1 : 0,
+      job.title, job.caption || "",
+      (job.files || []).map((f) => `${f.fileName}:${f.size}`).join(","),
+    ].join("|");
+    if (!this.zipSegCache) this.zipSegCache = new Map();
+    const hit = this.zipSegCache.get(cacheKey);
+    if (hit && hit.sig === sig) return hit.result;
     const enc = new TextEncoder();
     const entries = [];
     const postText = `کانال: ${job.title}\n`
@@ -5101,7 +5193,8 @@ export class MtProtoState {
       size: postBytes.length + 12,
       uncompSize: postBytes.length,
       crc: postCrc,
-      inline: this.zipCryptoEncrypt(ZIP_PASSWORD, postCrc, postBytes),
+      inline: job.zipPostEnc ? unb64(job.zipPostEnc)
+        : this.zipCryptoEncrypt(ZIP_PASSWORD, postCrc, postBytes),
     });
     job.files.forEach((f, i) => {
       entries.push({
@@ -5224,9 +5317,15 @@ export class MtProtoState {
     end.setUint32(16, spanned ? 0 : centralStart, true);
     segments.push({ start: coff, data: new Uint8Array(end.buffer) });
     coff += 22;
-    return { segments, total: coff, dataDisks: spanned ? dataDisks : null,
+    const result = { segments, total: coff,
+      dataDisks: spanned ? dataDisks : null,
       partCount: spanned ? dataDisks + 1
         : Math.ceil(coff / partSize) };
+    if (cacheKey) {
+      if (this.zipSegCache.size > 20) this.zipSegCache.clear();
+      this.zipSegCache.set(cacheKey, { sig, result });
+    }
+    return result;
   }
 
   // Download an exact byte range of one job file into memory (no temp
@@ -5362,6 +5461,116 @@ export class MtProtoState {
       }).catch(() => {});
     }
   }
+  // Full streaming password zip: download + CRC + ZipCrypto +
+  // upload overlap part by part, no temp DB rows. Per-part state
+  // snapshots (keys/crc per file) persist on the job BEFORE the
+  // part is sent, so a crash/retry regenerates byte-identical
+  // parts; delivered parts are never resent (part cursor/done).
+  zipStreamInit(job) {
+    if (!job.zipPartStates) job.zipPartStates = {};
+    if (!job.zipPostEnc) {
+      const seg = this.zipSegments(job, { spanned: !!job.spannedZip });
+      const inline = seg.segments.find((x) => x.data && x.start > 30);
+      // post.txt inline is the segment after its local header+name;
+      // find it via a fresh segment scan for the first data segment
+      // longer than a header whose entry is post.txt (start<200).
+      const postSeg = seg.segments.find((x) => x.data
+        && x.data.length > 12 && x.start < 200
+        && x.start > 30);
+      if (postSeg) job.zipPostEnc = b64(postSeg.data);
+    }
+    for (const f of job.files || []) {
+      if (!f.zipHeader) {
+        const header = new Uint8Array(12);
+        crypto.getRandomValues(header.subarray(0, 11));
+        header[11] = 0; // descriptor entry: check byte = mod time
+        f.zipHeader = [...header];
+      }
+    }
+    if (!job.zipPartStates[0]) {
+      job.zipPartStates[0] = (job.files || []).map(() => ({
+        keys: [...this.zipCryptoKeys(ZIP_PASSWORD).keys], crc: 0,
+      }));
+    }
+    job.encrypted = true;
+  }
+  async zipStreamPart(job, partIdx) {
+    this.zipStreamInit(job);
+    const { segments, total, partCount } = this.zipSegments(job,
+      { spanned: !!job.spannedZip });
+    const state = structuredClone(job.zipPartStates[partIdx]);
+    if (!state) throw new Error("zip stream state missing");
+    const start = partIdx * PART;
+    const end = Math.min(total, start + PART);
+    const parts = [];
+    for (const seg of segments) {
+      const segSize = seg.data ? seg.data.length : seg.size;
+      const segEnd = seg.start + segSize;
+      const from = Math.max(start, seg.start);
+      const to = Math.min(end, segEnd);
+      if (from >= to) continue;
+      if (seg.data) {
+        parts.push(seg.data.subarray(from - seg.start, to - seg.start));
+      } else if (seg.centralEntry) {
+        const crc = state[seg.centralEntry.fileIdx]
+          ? state[seg.centralEntry.fileIdx].crc : 0;
+        const bytes = this.centralBytes(seg.centralEntry, seg.nameBytes, crc);
+        parts.push(bytes.subarray(from - seg.start, to - seg.start));
+      } else if (seg.descriptorFileIdx !== undefined) {
+        const desc = this.descriptorBytes(
+          state[seg.descriptorFileIdx].crc,
+          seg.compSize, seg.uncompSize);
+        parts.push(desc.subarray(from - seg.start, to - seg.start));
+      } else {
+        // Encrypted file data: seg range = [header 12][raw bytes].
+        const i = seg.fileIdx;
+        const st = state[i];
+        const file = job.files[i];
+        const segFrom = from - seg.start;
+        const segTo = to - seg.start;
+        const out = new Uint8Array(segTo - segFrom);
+        let pos = 0;
+        const encryptInto = (plain, crcTrack) => {
+          let c = st.crc ^ 0xffffffff;
+          for (let j = 0; j < plain.length; j++) {
+            const b = plain[j];
+            if (crcTrack) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+            const t = (st.keys[2] | 2) >>> 0;
+            out[pos++] = b ^ ((Math.imul(t, t ^ 1) >>> 8) & 0xff);
+            st.keys[0] = (CRC_TABLE[(st.keys[0] ^ b) & 0xff]
+              ^ (st.keys[0] >>> 8)) >>> 0;
+            st.keys[1] = (Math.imul((st.keys[1]
+              + (st.keys[0] & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+            st.keys[2] = (CRC_TABLE[(st.keys[2]
+              ^ (st.keys[1] >>> 24)) & 0xff] ^ (st.keys[2] >>> 8)) >>> 0;
+          }
+          if (crcTrack) st.crc = (c ^ 0xffffffff) >>> 0;
+        };
+        if (segFrom < 12) {
+          encryptInto(new Uint8Array(file.zipHeader)
+            .subarray(segFrom, Math.min(12, segTo)), false);
+        }
+        if (segTo > 12) {
+          const rawFrom = Math.max(0, segFrom - 12);
+          const rawTo = segTo - 12;
+          const raw = await this.downloadRange(job, i, rawFrom, rawTo);
+          if (raw.length < rawTo - rawFrom) {
+            throw new Error("file range short read");
+          }
+          encryptInto(raw, true);
+        }
+        parts.push(out);
+      }
+    }
+    // Persist next part's snapshot before this part is sent; keep
+    // only the last two snapshots (retry of N or N+1).
+    job.zipPartStates[partIdx + 1] = state;
+    for (const k of Object.keys(job.zipPartStates)) {
+      if (Number(k) < partIdx) delete job.zipPartStates[k];
+    }
+    await this.saveJob(job, true);
+    return { parts, total, partCount };
+  }
   zipPartBytes(job, partIdx) {
     const { segments, total, partCount: segPartCount } = this.zipSegments(job,
       { spanned: !!job.spannedZip });
@@ -5395,6 +5604,16 @@ export class MtProtoState {
   }
 
   captionFor(job, extra = "", priorityLine = "") {
+    if (!this.captionCache) this.captionCache = new Map();
+    const cacheKey = `${job.id}|${extra}|${priorityLine}|${job.caption || ""}`;
+    const hit = this.captionCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const out = this.captionForInner(job, extra, priorityLine);
+    if (this.captionCache.size > 100) this.captionCache.clear();
+    this.captionCache.set(cacheKey, out);
+    return out;
+  }
+  captionForInner(job, extra = "", priorityLine = "") {
     const head = this.headerFor(job);
     const prefix = (job.template && job.template.captionPrefix) || "";
     const roundNote = (job.files || []).some((f) => f.round)
@@ -5492,7 +5711,9 @@ export class MtProtoState {
   }
   async prepareZipPartDesc(job, idx) {
     const fb = job.docFallback || 0;
-    const { parts, partCount } = this.zipPartBytes(job, idx);
+    const { parts, partCount } = job.zipStream
+      ? await this.zipStreamPart(job, idx)
+      : this.zipPartBytes(job, idx);
     if (!job.zipBase) job.zipBase = randomZipBase();
     return { kind: "zip", fileIdx: 0, idx, partCount, parts, fb,
       key: this.partKey(0, idx),
@@ -5610,7 +5831,7 @@ export class MtProtoState {
   async uploadPairStep(job) {
     const fb = job.docFallback || 0;
     if (job.baleCache) return null;
-    if (job.mode === "zip" && !job.encrypted) {
+    if (job.mode === "zip" && !job.encrypted && !job.zipStream) {
       return null; // single path runs prepareEncrypted first
     }
     if (job.stage !== "stream" && job.stage !== "upload") return null;
@@ -5618,7 +5839,7 @@ export class MtProtoState {
     const fileIdx = job.fileIdx || 0;
     let kind = null, partCount = 0;
     if (job.mode === "zip") {
-      if (job.stage === "stream") return null; // password zip: stored
+      if (job.stage === "stream" && !job.zipStream) return null;
       kind = "zip";
       partCount = this.zipPartCount(job);
     } else if (job.mode === "direct") {
@@ -5714,7 +5935,9 @@ export class MtProtoState {
         job.docFallback = ZIP_PASSWORD_FB;
         job.spannedZip = job.totalSize > PART;
         job.fileIdx = 0;
-        if (job.stage === "stream") this.switchToStoredDownload(job);
+        job.zipStream = true; job.encDownload = true;
+        delete job.zipPartStates; delete job.zipPostEnc;
+        for (const f of job.files || []) delete f.zipHeader;
         await this.restartPackaging(job, "pair-direct-to-password-zip");
       }
       // fb9 denied: no further packaging; permanent-error path parks.
@@ -5865,11 +6088,16 @@ export class MtProtoState {
       const fb = job.docFallback || 0;
       let parts, partCount;
       try {
-        if (!job.encrypted) {
-          const ready = await this.prepareEncrypted(job);
-          if (!ready) return false; // chunked encrypt slice done
+        if (job.zipStream) {
+          ({ parts, partCount } = await this.zipStreamPart(
+            job, job.partIdx));
+        } else {
+          if (!job.encrypted) {
+            const ready = await this.prepareEncrypted(job);
+            if (!ready) return false; // chunked encrypt slice done
+          }
+          ({ parts, partCount } = this.zipPartBytes(job, job.partIdx));
         }
-        ({ parts, partCount } = this.zipPartBytes(job, job.partIdx));
       } catch (err) {
         if (!/temp chunk missing/.test(String(err && err.message))) throw err;
         // Stored bytes gone: re-download as one fresh set; the
@@ -7057,13 +7285,31 @@ export class MtProtoState {
   // (a small post may pass an earlier LARGE transfer); recipient
   // copies keep post order among themselves.
   pickReadyJob(jobs, now, baleDown) {
-    const blockedByEarlier = (j) => ((j.stage === "upload" || j.stage === "stream" || j.stage === "relay-upload")
-      && jobs.some((o) => o.id < j.id && o.stage !== "pending"
-        && String(o.channelId) === String(j.channelId)
+    // Linear precompute instead of O(n^2) blockedByEarlier scans.
+    const earliestByChannel = new Map();
+    let earliestFanout = null;
+    for (const o of jobs) {
+      if (o.stage !== "pending") {
+        const k = String(o.channelId);
+        const cur = earliestByChannel.get(k);
+        if (!cur || o.id < cur.id) earliestByChannel.set(k, o);
+      }
+      if (o.kind === "fanout"
+          && (!earliestFanout || o.id < earliestFanout)) {
+        earliestFanout = o.id;
+      }
+    }
+    const blockedByEarlier = (j) => {
+      if (j.kind === "fanout" && earliestFanout && earliestFanout < j.id) {
+        return true;
+      }
+      if (!(j.stage === "upload" || j.stage === "stream"
+          || j.stage === "relay-upload")) return false;
+      const o = earliestByChannel.get(String(j.channelId));
+      return !!(o && o.id < j.id
         && !(jobEstimatedBytes(j) <= PART
-          && jobEstimatedBytes(o) > PART)))
-      || (j.kind === "fanout"
-        && jobs.some((o) => o.id < j.id && o.kind === "fanout"));
+          && jobEstimatedBytes(o) > PART));
+    };
     return jobs
       .filter((j) => j.kind !== "group-relay")
       .filter((j) => !this.processingJobs.has(j.id))
@@ -8006,9 +8252,13 @@ export class MtProtoState {
       } else {
         job.pendingClicked = true;
         job.quotaPending = false;
+        if (job.mode === "zip" && job.files
+            && job.files.every((f) => f.location || f.cached
+              || (job.directLink && f.size))) job.zipStream = true;
         const streamable = job.files && job.files.length
           && !isSmallDocAlbumJob(job)
-          && ["direct", "sticker"].includes(job.mode)
+          && (["direct", "sticker"].includes(job.mode)
+            || (job.mode === "zip" && job.zipStream))
           && job.files.every((f) => f.location || f.cached
             || (job.directLink && f.size));
         job.stage = !(job.files && job.files.length) ? "upload"
@@ -8277,10 +8527,12 @@ export class MtProtoState {
         view = this.channelSettings(c, Number(parts[3]) || 0, parts[4] === "1");
       }
     }
-    await this.bale("answerCallbackQuery", {
+    // No blanket alarm here: display-only callbacks must not wake
+    // the DO again a second later. Actions that need work set
+    // their own alarm above (lock/monitoring/refresh/download).
+    const answerPromise = this.bale("answerCallbackQuery", {
       callback_query_id: cb.id, ...(toast ? { text: toast } : {}),
     }).catch(() => {});
-    await this.alarmAt(Date.now() + 1000).catch(() => {});
     if (view && cb.message) {
       let result = null;
       try {
@@ -8291,6 +8543,7 @@ export class MtProtoState {
       } catch {
         result = await send(view.text, view.markup);
       }
+      await answerPromise;
       if (parts[0] === "help") {
         await this.recordHelpDelivery(
           result && result.message_id !== undefined
@@ -8308,9 +8561,11 @@ export class MtProtoState {
       at: new Date().toISOString(), via,
       messageId: (result && result.message_id) ?? null, buttons,
     };
-    await this.put("last-help-delivery", record).catch(() => {});
-    console.log("help delivered", via, "message", record.messageId,
-      "buttons", buttons.join(" | "));
+    const sig = buttons.join("|");
+    if (this.helpDeliverySig !== sig) {
+      this.helpDeliverySig = sig;
+      await this.put("last-help-delivery", record).catch(() => {});
+    }
     return record;
   }
   helpView(section) {
@@ -8590,8 +8845,11 @@ export class MtProtoState {
       savedIntervalMs: settings.savedMonitoring ? 10_000 : MONITOR_SLOW_MS,
       savedLastCheckAt: (this.savedCheckMem || settings.savedCheckAt)
         ? new Date(this.savedCheckMem || settings.savedCheckAt).toISOString() : null,
-      quota: await this.quotaStatus().then(({ metrics, ...q }) => q),
-      limits: await this.limitsStatus(null),
+      ...(await (async () => {
+        const q = await this.quotaStatus();
+        const { metrics, ...quota } = q;
+        return { quota, limits: await this.limitsStatus(null, q) };
+      })()),
       quotaRescue: await this.cachedKv("quota-rescue", null)
         .then((r) => r && { level: r.level, percent: r.percent,
           pinned: !!r.pinned, pinError: r.pinError || null }),

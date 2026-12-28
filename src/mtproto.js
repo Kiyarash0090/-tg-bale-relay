@@ -31,6 +31,13 @@ const INIT_CONNECTION = 0xc1cd5ea9;
 const UPDATES_STATE = 0xa56c2a3e;
 export const TL_LAYER = 237;
 
+// Shared codecs: constructing TextEncoder/TextDecoder per string field
+// was pure allocation churn on every RPC body built or error decoded.
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+const EMPTY = new Uint8Array(0);
+const PAD = new Uint8Array(3); // zero padding for TL bytes fields (<=3)
+
 function concat(...parts) {
   let len = 0;
   for (const p of parts) len += p.length;
@@ -181,10 +188,24 @@ const wordAt = (d, o) => (d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o
 function putWord(d, o, w) {
   d[o] = w >>> 24; d[o + 1] = w >>> 16; d[o + 2] = w >>> 8; d[o + 3] = w;
 }
-export function igeCrypt(data, key, iv, decrypt) {
-  const words = expandKey(key);
-  const rk = decrypt ? decryptRoundKeys(words) : words;
-  const out = new Uint8Array(data.length);
+// Single-entry AES round-key cache. Per-message MTProto keys are
+// derived fresh (random padding -> fresh msg_key), so this only hits
+// when the same key is reused (auth-key handshake retries, tests);
+// the 32-byte compare that misses is far cheaper than a key expansion.
+// Bounded to one key so no key material accumulates in the isolate.
+let aesCache = null;
+function roundKeys(key, decrypt) {
+  if (!aesCache || !equal(aesCache.key, key)) {
+    aesCache = { key: key.slice(), enc: expandKey(key), dec: null };
+  }
+  if (decrypt && !aesCache.dec) aesCache.dec = decryptRoundKeys(aesCache.enc);
+  return decrypt ? aesCache.dec : aesCache.enc;
+}
+// `out` (optional, exactly data.length) lets callers encrypt straight
+// into the final packet buffer instead of copying ciphertext after.
+export function igeCrypt(data, key, iv, decrypt, out) {
+  const rk = roundKeys(key, decrypt);
+  if (!out) out = new Uint8Array(data.length);
   const block = new Uint32Array(4);
   let pc0 = wordAt(iv, 0), pc1 = wordAt(iv, 4), pc2 = wordAt(iv, 8), pc3 = wordAt(iv, 12);
   let pp0 = wordAt(iv, 16), pp1 = wordAt(iv, 20), pp2 = wordAt(iv, 24), pp3 = wordAt(iv, 28);
@@ -217,26 +238,44 @@ class CtrStream {
     const k = await crypto.subtle.importKey("raw", new Uint8Array(key), { name: "AES-CTR" }, false, ["encrypt"]);
     return new CtrStream(k, new Uint8Array(counter));
   }
-  async apply(data) {
+  async apply(data) { return this.applyPrefixed(null, data); }
+  // prefix+data as one stream chunk (transport length prefix + packet)
+  // without first concatenating them into a throwaway copy. When the
+  // stream is block-aligned and there is no prefix, `data` goes to
+  // WebCrypto as-is: no padded copy of (potentially 1MB) frames at all.
+  async applyPrefixed(prefix, data) {
+    const used = this.used;
+    const total = (prefix ? prefix.length : 0) + data.length;
+    let input;
+    if (used === 0 && !prefix) {
+      input = data;
+    } else {
+      input = new Uint8Array(used + total);
+      if (prefix) input.set(prefix, used);
+      input.set(data, used + (prefix ? prefix.length : 0));
+    }
     const counter = this.counter.slice();
-    const padded = new Uint8Array(this.used + data.length);
-    padded.set(data, this.used);
-    let carry = padded.length >>> 4;
+    let carry = input.length >>> 4;
     for (let i = 15; i >= 0 && carry > 0; i--) {
       carry += this.counter[i];
       this.counter[i] = carry & 0xff;
       carry = Math.floor(carry / 256);
     }
-    const used = this.used;
-    this.used = padded.length & 15;
+    this.used = input.length & 15;
     const result = new Uint8Array(await crypto.subtle.encrypt(
-      { name: "AES-CTR", counter, length: 128 }, this.key, padded));
+      { name: "AES-CTR", counter, length: 128 }, this.key, input));
     return used ? result.subarray(used) : result;
   }
 }
 
 // ---------- Session ----------
+// Single-entry cache: the same session string is parsed on every
+// monitor tick / connection open (base64 decode + 256-byte copy each
+// time). The returned object is shared and must be treated as
+// immutable; nothing in the relay mutates dcId/authKey.
+let sessionCache = null;
 export function parseSession(value) {
+  if (sessionCache && sessionCache.value === value) return sessionCache.parsed;
   if (!value || value[0] !== "1") throw new Error("unsupported session format");
   const binary = atob(value.slice(1).trim());
   const bytes = new Uint8Array(binary.length);
@@ -246,13 +285,29 @@ export function parseSession(value) {
   const addrLen = view.getInt16(1, false);
   const authKey = bytes.slice(1 + 2 + addrLen + 2);
   if (!DC_HOSTS[dcId] || authKey.length !== 256) throw new Error("invalid session payload");
-  return { dcId, authKey };
+  const parsed = { dcId, authKey };
+  sessionCache = { value, parsed };
+  return parsed;
+}
+
+// auth_key_id = last 8 bytes of SHA-1(authKey), recomputed on every
+// connection open before. Cached against a private copy of the key
+// (byte compare, so a caller mutating its array cannot poison it);
+// one entry only, matching the session cache above. Cross-DC keys
+// simply replace the entry and recompute.
+let authKeyIdCache = null;
+async function authKeyIdFor(authKey) {
+  if (authKeyIdCache && equal(authKeyIdCache.key, authKey)) return authKeyIdCache.id;
+  const id = (await digest("SHA-1", authKey)).slice(-8);
+  authKeyIdCache = { key: authKey.slice(), id };
+  return id;
 }
 
 // ---------- Obfuscated abridged transport over outbound WebSocket ----------
 class Transport {
   constructor() {
-    this.buffer = new Uint8Array(0);
+    this.buffer = EMPTY;
+    this.bufferOff = 0; // consumed prefix of buffer (avoids re-slicing)
     this.packets = [];
     this.waiters = [];
     this.chain = Promise.resolve();
@@ -285,7 +340,7 @@ class Transport {
     this.dec = await CtrStream.create(reversed.slice(0, 32), reversed.slice(32, 48));
     header.set([0xef, 0xef, 0xef, 0xef], 56);
     const encrypted = await this.enc.apply(header);
-    header.set(encrypted.slice(56, 64), 56);
+    header.set(encrypted.subarray(56, 64), 56);
 
     this.socket = socket;
     this.closed = false;
@@ -308,7 +363,7 @@ class Transport {
       const prefix = words < 127
         ? new Uint8Array([words])
         : new Uint8Array([0x7f, words & 0xff, (words >>> 8) & 0xff, (words >>> 16) & 0xff]);
-      this.socket.send(await this.enc.apply(concat(prefix, packet)));
+      this.socket.send(await this.enc.applyPrefixed(prefix, packet));
     };
     this.sendChain = this.sendChain.then(run, run);
     return this.sendChain;
@@ -328,28 +383,49 @@ class Transport {
   }
   async receive(encrypted) {
     const plain = await this.dec.apply(encrypted);
-    this.buffer = this.buffer.length ? concat(this.buffer, plain) : plain;
+    if (this.bufferOff === this.buffer.length) {
+      // Nothing buffered: adopt the decrypted chunk as-is.
+      this.buffer = plain;
+      this.bufferOff = 0;
+    } else {
+      // Partial frame buffered: join it with the new chunk (the only
+      // copy on this path; complete frames below are handed out as
+      // views into the buffer, which is never mutated in place).
+      this.buffer = concat(this.buffer.subarray(this.bufferOff), plain);
+      this.bufferOff = 0;
+    }
     for (;;) {
-      if (this.buffer.length < 1) return;
-      const first = this.buffer[0];
+      const off = this.bufferOff;
+      const avail = this.buffer.length - off;
+      if (avail < 1) break;
+      const first = this.buffer[off];
       const prefixLen = first === 0x7f ? 4 : 1;
-      if (this.buffer.length < prefixLen) return;
+      if (avail < prefixLen) break;
       const words = first === 0x7f
-        ? this.buffer[1] | (this.buffer[2] << 8) | (this.buffer[3] << 16)
+        ? this.buffer[off + 1] | (this.buffer[off + 2] << 8) | (this.buffer[off + 3] << 16)
         : first;
       if (words === 0 || first > 0x7f) throw new Error("invalid abridged frame");
       const total = prefixLen + words * 4;
-      if (this.buffer.length < total) return;
-      const packet = this.buffer.slice(prefixLen, total);
-      this.buffer = this.buffer.slice(total);
+      if (avail < total) break;
+      const packet = this.buffer.subarray(off + prefixLen, off + total);
+      this.bufferOff = off + total;
       const waiter = this.waiters.shift();
       if (waiter) { clearTimeout(waiter.timer); waiter.resolve(packet); }
       else this.packets.push(packet);
+    }
+    if (this.bufferOff === this.buffer.length) {
+      // Fully consumed: drop the reference so a 1MB chunk buffer is
+      // not retained by the transport between frames.
+      this.buffer = EMPTY;
+      this.bufferOff = 0;
     }
   }
   fail(error) {
     const wasClosed = this.closed;
     this.closed = true;
+    this.buffer = EMPTY;
+    this.bufferOff = 0;
+    this.packets.length = 0;
     if (!wasClosed && this.onClose) { try { this.onClose(); } catch {} }
     for (const w of this.waiters.splice(0)) {
       clearTimeout(w.timer);
@@ -369,12 +445,13 @@ class Writer {
   uint(v) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); this.parts.push(b); return this; }
   int(v) { this.parts.push(intBytes(v)); return this; }
   long(v) { this.parts.push(longBytes(v)); return this; }
-  string(s) { return this.bytes(new TextEncoder().encode(s)); }
+  string(s) { return this.bytes(TEXT_ENCODER.encode(s)); }
   bytes(data) {
     const head = data.length <= 253 ? new Uint8Array([data.length])
       : new Uint8Array([254, data.length & 0xff, (data.length >>> 8) & 0xff, (data.length >>> 16) & 0xff]);
     const pad = (4 - ((head.length + data.length) % 4)) % 4;
-    this.parts.push(head, data, new Uint8Array(pad));
+    if (pad) this.parts.push(head, data, PAD.subarray(0, pad));
+    else this.parts.push(head, data);
     return this;
   }
   raw(data) { this.parts.push(data); return this; }
@@ -419,7 +496,7 @@ async function decodeResult(data, decode) {
   const ctor = view.getUint32(0, true);
   if (ctor === GZIP_PACKED) return decodeResult(await gunzip(readTlBytes(data, 4)), decode);
   if (ctor === RPC_ERROR) {
-    throw new RpcError(view.getInt32(4, true), new TextDecoder().decode(readTlBytes(data, 8)));
+    throw new RpcError(view.getInt32(4, true), TEXT_DECODER.decode(readTlBytes(data, 8)));
   }
   if (decode) return decode(data);
   if (ctor === UPDATES_STATE) {
@@ -438,23 +515,52 @@ async function decodeResult(data, decode) {
 // ---------- MTProto 2.0 message layer ----------
 async function deriveKeyIv(authKey, msgKey, outgoing) {
   const x = outgoing ? 0 : 8;
+  const aIn = new Uint8Array(52);
+  aIn.set(msgKey);
+  aIn.set(authKey.subarray(x, x + 36), 16);
+  const bIn = new Uint8Array(52);
+  bIn.set(authKey.subarray(x + 40, x + 76));
+  bIn.set(msgKey, 36);
   const [a, b] = await Promise.all([
-    digest("SHA-256", concat(msgKey, authKey.subarray(x, x + 36))),
-    digest("SHA-256", concat(authKey.subarray(x + 40, x + 76), msgKey)),
+    digest("SHA-256", aIn),
+    digest("SHA-256", bIn),
   ]);
-  return {
-    key: concat(a.subarray(0, 8), b.subarray(8, 24), a.subarray(24, 32)),
-    iv: concat(b.subarray(0, 8), a.subarray(8, 24), b.subarray(24, 32)),
-  };
+  const key = new Uint8Array(32);
+  key.set(a.subarray(0, 8));
+  key.set(b.subarray(8, 24), 8);
+  key.set(a.subarray(24, 32), 24);
+  const iv = new Uint8Array(32);
+  iv.set(b.subarray(0, 8));
+  iv.set(a.subarray(8, 24), 8);
+  iv.set(b.subarray(24, 32), 24);
+  return { key, iv };
 }
 async function encryptMessage(authKey, authKeyId, salt, sessionId, msgId, seq, body) {
-  const header = concat(longBytes(salt), longBytes(sessionId), longBytes(msgId),
-    intBytes(seq), intBytes(body.length), body);
-  const pad = 12 + ((16 - ((header.length + 12) % 16)) % 16);
-  const inner = concat(header, random(pad));
-  const msgKey = (await digest("SHA-256", concat(authKey.subarray(88, 120), inner))).subarray(8, 24);
+  const base = 32 + body.length;
+  const pad = 12 + ((16 - ((base + 12) % 16)) % 16);
+  const innerLen = base + pad;
+  // The msg_key hash input is authKey[88:120] || inner, so build the
+  // inner plaintext inside that buffer: body is copied once total
+  // (not header-concat + hash-concat + packet-concat as before), and
+  // IGE encrypts straight into the final packet buffer.
+  const hashInput = new Uint8Array(32 + innerLen);
+  hashInput.set(authKey.subarray(88, 120));
+  const inner = hashInput.subarray(32);
+  const view = new DataView(inner.buffer, inner.byteOffset, innerLen);
+  view.setBigInt64(0, salt, true);
+  view.setBigInt64(8, sessionId, true);
+  view.setBigInt64(16, msgId, true);
+  view.setInt32(24, seq, true);
+  view.setInt32(28, body.length, true);
+  inner.set(body, 32);
+  crypto.getRandomValues(inner.subarray(base));
+  const msgKey = (await digest("SHA-256", hashInput)).subarray(8, 24);
   const { key, iv } = await deriveKeyIv(authKey, msgKey, true);
-  return concat(authKeyId, msgKey, igeCrypt(inner, key, iv, false));
+  const packet = new Uint8Array(24 + innerLen);
+  packet.set(authKeyId);
+  packet.set(msgKey, 8);
+  igeCrypt(inner, key, iv, false, packet.subarray(24));
+  return packet;
 }
 async function decryptMessage(packet, authKey, authKeyId, sessionId) {
   if (packet.length === 4) {
@@ -467,7 +573,12 @@ async function decryptMessage(packet, authKey, authKeyId, sessionId) {
   const msgKey = packet.subarray(8, 24);
   const { key, iv } = await deriveKeyIv(authKey, msgKey, false);
   const inner = igeCrypt(packet.subarray(24), key, iv, true);
-  const expected = (await digest("SHA-256", concat(authKey.subarray(96, 128), inner))).subarray(8, 24);
+  // WebCrypto has no incremental hash, so verifying msg_key needs
+  // authKey[96:128] || inner contiguous: one copy of the plaintext.
+  const hashInput = new Uint8Array(32 + inner.length);
+  hashInput.set(authKey.subarray(96, 128));
+  hashInput.set(inner, 32);
+  const expected = (await digest("SHA-256", hashInput)).subarray(8, 24);
   if (!equal(msgKey, expected)) throw new Error("msg_key mismatch");
   const view = new DataView(inner.buffer, inner.byteOffset, inner.byteLength);
   const salt = view.getBigInt64(0, true);
@@ -501,7 +612,7 @@ async function readEvents(body, ackIds, decodeFor) {
       const len = view.getInt32(off + 12, true);
       const inner = body.subarray(off + 16, off + 16 + len);
       if (seq % 2 === 1) ackIds.push(msgId);
-      events.push(...await readEvents(inner, ackIds, decodeFor));
+      for (const event of await readEvents(inner, ackIds, decodeFor)) events.push(event);
       off += 16 + len;
     }
     return events;
@@ -554,7 +665,7 @@ export class MtConnection {
   static async open(sessionValue, options = {}) {
     const auth = options.auth || parseSession(sessionValue);
     const conn = new MtConnection(auth, options.serverSalt, options.apiId);
-    conn.authKeyId = (await digest("SHA-1", conn.authKey)).slice(-8);
+    conn.authKeyId = await authKeyIdFor(conn.authKey);
     await conn.transport.connect(DC_HOSTS[conn.dcId], options.timeoutMs || 15000);
     if (options.onSocketOpen) options.onSocketOpen();
     if (options.onSocketClose) conn.transport.onClose = options.onSocketClose;
@@ -652,7 +763,11 @@ export class MtConnection {
     });
   }
   close() {
-    this.sendAck().catch(() => {});
+    // No ack flush on close: it cost a full encrypted round-trip
+    // (hash + IGE + CTR + socket write) on every short-lived monitor
+    // connection for ids the server no longer needs once the socket
+    // is gone. Batched acks during the connection's life (readLoop,
+    // >=8 ids) are unchanged.
     this.transport.close();
   }
 }
@@ -700,8 +815,11 @@ export class MtUnencryptedConnection {
     const deadline = Date.now() + timeoutMs;
     const msgId = nextMsgId(this.lastMsgId);
     this.lastMsgId = msgId;
-    const packet = concat(new Uint8Array(8), longBytes(msgId),
-      intBytes(body.length), body);
+    const packet = new Uint8Array(20 + body.length);
+    const packetView = new DataView(packet.buffer);
+    packetView.setBigInt64(8, msgId, true);
+    packetView.setInt32(16, body.length, true);
+    packet.set(body, 20);
     await this.transport.send(packet);
     for (;;) {
       const answer = await this.transport.receivePacket(deadline - Date.now());

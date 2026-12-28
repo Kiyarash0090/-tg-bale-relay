@@ -10,6 +10,11 @@ name = "tg-bale-relay"
 main = "src/worker.js"
 compatibility_date = "2026-11-08"
 workers_dev = true
+# Minify the bundle: smaller script = less cold-start parse/compile
+# work on the free plan. No keep_names: nothing here relies on
+# function/class names at runtime (DO class is bound by export name
+# in the bundle entry, which esbuild preserves for exports).
+minify = true
 
 [observability]
 enabled = true
