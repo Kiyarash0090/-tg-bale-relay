@@ -6,7 +6,6 @@
 //
 // Pure functions only — no env, no fetch — so they are unit-testable.
 
-export const TG_BOT_FILE_LIMIT = 20 * 1024 * 1024; // Bot API getFile cap
 // Bale bot upload cap is 20MB; stay under decimal 20,000,000 with
 // multipart overhead margin for any single file/request.
 export const BALE_UPLOAD_SAFE_BYTES = 19_000_000;

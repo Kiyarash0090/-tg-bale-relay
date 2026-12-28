@@ -28,7 +28,6 @@ const RPC_ERROR = 0x2144ca19;
 const VECTOR = 0x1cb5c415;
 const INVOKE_WITH_LAYER = 0xda9b0d0d;
 const INIT_CONNECTION = 0xc1cd5ea9;
-const UPDATES_GET_STATE = 0xedd4882a;
 const UPDATES_STATE = 0xa56c2a3e;
 export const TL_LAYER = 237;
 
@@ -399,9 +398,6 @@ export function wrapInitConnection(body, apiId) {
     .string("Cloudflare Worker").string("workerd").string("tg-bale-relay")
     .string("en").string("").string("en")
     .raw(body).result();
-}
-export function encodeGetState() {
-  return new Writer().uint(UPDATES_GET_STATE).result();
 }
 function encodeMsgsAck(ids) {
   const w = new Writer().uint(MSGS_ACK).uint(VECTOR).uint(ids.length);

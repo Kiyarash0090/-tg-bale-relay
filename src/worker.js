@@ -79,17 +79,11 @@ const DOWNLOAD_PARALLEL = 1; // sequential reused connection: 4.38MB/s measured;
 // 8 parallel getFile RPCs immediately trigger FLOOD_WAIT_1
 const UPLOAD_BURST_MS = 9_000; // Bale parts back-to-back per alarm tick
 const JOB_ALARM_MS = 100; // next job step wake-up (was 1000)
-const ROW = 64 * 1024; // legacy DO SQLite blob row size (in-flight jobs)
 const ROW_NEW = 4 * 1024 * 1024; // new jobs: 4MB rows, buffered (quarter chunk writes)
 const DOWNLOAD_FLUSH_BYTES = 8 * 1024 * 1024; // persist progress every 8MB
 const QUOTA_DAILY_WRITES = 100_000; // DO free-tier rows written / account / day
 const QUOTA_PERSIST_EVERY_WRITES = 100; // batched counter flush threshold
 const QUOTA_PERSIST_INTERVAL_MS = 5 * 60_000; // ...or at least this often
-// One-time floor: on 2026-12-27 the pre-fix counter displayed 1709
-// writes before a restart dropped it to the stored ~1368. Never show
-// less than that already-seen value again today; inert after today.
-const QUOTA_FLOOR_DAY = "2026-12-27";
-const QUOTA_FLOOR_COUNT = 1709;
 // Free-plan daily limits shown in /status + Bale status menu. All
 // counters are internal and piggyback on the existing quota-record
 // flush: showing limits adds no DO writes of its own. Exact
@@ -217,9 +211,7 @@ const CACHE_FLUSH_MS = 120_000;
 const CACHED_KV_KEYS = new Set(["pending-channel-diff",
   "pending-history-recovery", "bale-down-until", "quota-rescue",
   "channels-refresh", "channels-refresh-result", "bale-recipients",
-  "group-routes", "template-settings", "bale-update-offset",
-  "bale-poll-init", "parked-recovery-v2-offset",
-  "recipients-migrated-v1"]);
+  "group-routes", "template-settings", "bale-update-offset"]);
 // Conditional Bale polling: normally one getUpdates per 5 min (webhook
 // is primary). If a poll actually finds updates the webhook missed,
 // fast polling resumes for a window; a fresh webhook delivery proves
@@ -423,28 +415,8 @@ export function isDocumentAlbumFiles(files) {
     && !files.some((f) => f.sticker);
 }
 // Per-recipient fan-out state lives inside the ONE aggregate job.
-// Legacy jobs (recipientIdx/copyIdx) migrate in place: recipients
-// before the index are done, the current one resumes at copyIdx.
 export function normalizeFanoutRecipients(job) {
-  const total = (job.sourceIds || []).length;
-  const legacyIdx = job.recipientIdx || 0;
-  job.fanoutRecipients = (job.fanoutRecipients || []).map((r, i) => {
-    if (r.status) return r;
-    const done = i < legacyIdx
-      || (job.fanoutResults && job.fanoutResults[r.id] === "ok");
-    const failed = job.fanoutResults
-      && /^error/.test(String(job.fanoutResults[r.id] || ""));
-    return {
-      id: String(r.id), title: r.title || null,
-      next: done || failed ? total
-        : i === legacyIdx ? Math.min(job.copyIdx || 0, total) : 0,
-      attempts: i === legacyIdx ? (job.recipientAttempts || 0) : 0,
-      transientAttempts: 0, readyAt: 0, resultIds: [], missing: 0,
-      status: done ? "ok" : failed ? "error" : "pending",
-      ...(failed ? { error: String(job.fanoutResults[r.id]).slice(0, 160) } : {}),
-    };
-  });
-  return job.fanoutRecipients;
+  return job.fanoutRecipients || [];
 }
 export function albumResultShape(result) {
   const items = Array.isArray(result) ? result
@@ -695,7 +667,7 @@ export class MtProtoState {
     // Recipient fan-out is MEMORY-ONLY by owner decision: no DB job,
     // no delivery record. Restart/outage may lose pending copies.
     this.fanoutQueue = []; this.fanoutSeq = 0;
-    this.fanoutSeenMem = new Map(); this.fanoutAdopted = false;
+    this.fanoutSeenMem = new Map();
     this.relayAlbumMem = null; // key -> stored album (loaded once)
     this.lastSweepAtMem = new Map(); // channelId -> last safety sweep
     this.deliveryLogMem = new Map(); // jobId -> aggregated delivery log
@@ -704,7 +676,7 @@ export class MtProtoState {
     this.monitorConn = null; this.monitorConnAt = 0;
     this.awakeActive = 0; this.socketOpen = 0; this.awakeSince = 0; // union wall-time tracker
     this.lastBaleWebhookAt = 0; this.balePollFastUntil = 0;
-    this.quotaBaselinePending = true; this.channelsPersistAt = 0;
+    this.channelsPersistAt = 0;
     this.sql = ctx.storage.sql;
     this.sqlExec(`CREATE TABLE IF NOT EXISTS chunks (
       job TEXT NOT NULL, file INTEGER NOT NULL, idx INTEGER NOT NULL,
@@ -815,9 +787,7 @@ export class MtProtoState {
       // Before the first load, mem.count is only the delta written
       // since this DO instance started; add it on top of the stored
       // total instead of max()-ing it away.
-      const base = Math.max(
-        stored && stored.day === day ? (stored.count || 0) : 0,
-        day === QUOTA_FLOOR_DAY ? QUOTA_FLOOR_COUNT : 0);
+      const base = stored && stored.day === day ? (stored.count || 0) : 0;
       mem.count = base + mem.count;
       mem.persisted = base;
       const storedMetrics = stored && stored.day === day
@@ -1208,29 +1178,6 @@ export class MtProtoState {
       await this.put("bale-file-cache", this.fileCacheMem);
     }
   }
-  // 2026-12-27 DO free-tier rows-written quota exhausted ~16:07Z.
-  // Kiarash: downtime posts must NOT be recovered. On first tick
-  // after quota reset, re-baseline like off->on (skip backlog).
-  // Until the marker write succeeds, monitor/saved stay gated.
-  async ensureQuotaBaseline() {
-    if (!this.quotaBaselinePending) return true;
-    const settings = await this.settings();
-    if (settings.quotaBaseline20261227) { this.quotaBaselinePending=false; return true; }
-    try {
-      settings.monitoring = false;
-      settings.quotaBaseline20261227 = true;
-      settings.savedBaselineAt = Date.now();
-      await this.saveSettings(settings, true);
-      await this.setMonitoring(true, Date.now(), { notify:false });
-      // setMonitoring re-read settings; marker survives in stored copy
-      this.quotaBaselinePending = false;
-      console.log("quota baseline resync armed, downtime posts skipped");
-      return true;
-    } catch (err) {
-      console.error("quota baseline pending", String((err&&err.message)||err).slice(0,120));
-      return false;
-    }
-  }
   // Resume baseline: turning monitoring back on must NOT transfer
   // posts published while it was off. The baseline timestamp is set
   // at the off->on transition; acceptMessages drops anything older,
@@ -1318,30 +1265,14 @@ export class MtProtoState {
     if (conn && this.monitorConn === conn) this.monitorConn = null;
     if (conn) { try { conn.close(); } catch {} }
   }
-  // Zip default: OFF for a channel that was never explicitly configured.
-  // Channels already locked when this default changed (or with zip
-  // explicitly off, the only explicit state distinguishable from the old
-  // zip-on default) are marked zipConfigured by a one-time migration so
-  // their effective setting is preserved; an explicit toggle in channel
-  // settings sets zipConfigured and then persists across unlock/relock.
+  // Zip default: OFF for a channel that was never explicitly configured;
+  // an explicit toggle sets zipConfigured and persists across
+  // unlock/relock.
   zipEnabled(c) { return !!(c && c.zipConfigured && c.zip !== false); }
   async channels() {
     if (this.channelsMem) return this.channelsMem;
     const channels = await this.get("channels", []);
     this.channelsMem = channels;
-    if (channels.length && !(await this.get("zip-default-off-v1", false))) {
-      for (const c of channels) {
-        if (c.locked || c.zip === false) {
-          if (c.zip === undefined) c.zip = true;
-          c.zipConfigured = true;
-        } else {
-          c.zip = false;
-          c.zipConfigured = false;
-        }
-      }
-      await this.saveChannels(channels);
-      await this.put("zip-default-off-v1", true);
-    }
     return channels;
   }
   // Refresh registry from Telegram dialogs so channels joined after the
@@ -1462,24 +1393,6 @@ export class MtProtoState {
   async recipients() {
     let list = await this.cachedKv("bale-recipients", []);
     list = Array.isArray(list) ? list.filter((r) => r && r.id) : [];
-    // One-time migration: former "limited admins" become recipients
-    // so they keep receiving channel posts under the unified section.
-    if (!(await this.cachedKv("recipients-migrated-v1", false))) {
-      const extra = await this.get("bale-admins", []);
-      const fromEnv = String(this.env.BALE_ADMIN_IDS || "")
-        .split(",").flatMap((x) => x.trim().split(" "))
-        .map((x) => x.trim()).filter(Boolean);
-      const seen = new Set(list.map((r) => String(r.id)));
-      for (const id of [...fromEnv,
-          ...(Array.isArray(extra) ? extra.map(String) : [])]) {
-        if (!id || id === this.adminId() || seen.has(id)) continue;
-        seen.add(id);
-        list.push({ id, enabled: true, title: null });
-      }
-      await this.saveRecipients(list);
-      await this.del("bale-admins");
-      await this.put("recipients-migrated-v1", true);
-    }
     return list;
   }
   async saveRecipients(list) {
@@ -2150,20 +2063,6 @@ export class MtProtoState {
     job.id = `fanout-mem-${++this.fanoutSeq}`;
     this.fanoutQueue.push(job);
     return true;
-  }
-  async adoptLegacyFanoutJobs() {
-    if (this.fanoutAdopted) return;
-    this.fanoutAdopted = true;
-    // One-time: move pre-existing DB fan-out jobs into memory and
-    // delete their DB records + old recipient delivery records.
-    for (const j of await this.listJobs()) {
-      if (j.kind !== "fanout") continue;
-      this.queueFanoutMem(j);
-      await this.deleteJob(j);
-    }
-    const old = await this.listKv({ prefix: "fanout-delivery:" });
-    for (const k of old.keys()) await this.del(k);
-    if (old.size) console.log("removed legacy fanout delivery records", old.size);
   }
   async processFanoutMem() {
     const job = this.fanoutQueue[0]; // strict post order
@@ -3934,7 +3833,6 @@ export class MtProtoState {
     // Acceptance waits only for the account re-baseline (getState);
     // per-channel pts sync continues in the background while the
     // baseline date filter drops off-period posts.
-    if (!(await this.ensureQuotaBaseline())) return;
     const settings0 = await this.settings();
     if (!settings0.monitoring
         || (settings0.monitoringResync
@@ -4636,7 +4534,7 @@ export class MtProtoState {
     if (media.size) file.size = media.size;
   }
 
-  rowSize(job, fileIdx) { return job.files[fileIdx].rowSize || ROW; }
+  rowSize(job, fileIdx) { return job.files[fileIdx].rowSize || ROW_NEW; }
 
   storeChunk(job, fileIdx, offset, data) {
     const rowSize = this.rowSize(job, fileIdx);
@@ -4966,7 +4864,6 @@ export class MtProtoState {
         }
         if (!specs.length) { file.done = true; }
         else {
-          const batchStart = Date.now();
           let results;
           try {
             const pool = await this.downloadPool(file.dcId);
@@ -6967,7 +6864,6 @@ export class MtProtoState {
     const interval = settings.savedMonitoring ? 10_000 : MONITOR_SLOW_MS;
     if (now - Math.max(this.savedCheckMem||0, settings.savedCheckAt || 0) < interval) return;
     this.savedCheckMem = now; // memory only: no row write per check
-    if (!(await this.ensureQuotaBaseline())) return;
     let messages;
     try {
       messages = conn
@@ -7433,8 +7329,6 @@ export class MtProtoState {
     const tickStartedAt = Date.now();
     try {
       await this.loadQuotaCounter();
-      await this.adoptLegacyFanoutJobs().catch((err) =>
-        console.error("fanout adopt failed", String((err && err.message) || err)));
       await this.checkQuotaRescue().catch((err) =>
         console.error("quota rescue tick failed", String((err && err.message) || err)));
       // Relay lane first: group relay is realtime (webhook-driven), so
@@ -7467,12 +7361,6 @@ export class MtProtoState {
         }
       })().catch((err) => console.error("relay lane failed", String((err && err.message) || err)));
 
-      if (!(await this.cachedKv("parked-recovery-v2-offset", false))) {
-        await this.put("parked-recovery-v2-offset", true);
-        await this.recoverParked().catch((err) =>
-          console.error("parked recovery failed",
-            String((err && err.message) || err)));
-      }
       {
         const st0 = await this.settings();
         if (!st0.monitoring) {
@@ -8854,7 +8742,6 @@ export class MtProtoState {
     if (!force && this.lastBalePoll && now - this.lastBalePoll < pollGap) return;
     this.lastBalePoll = now;
     let offset = await this.cachedKv("bale-update-offset", 0);
-    const firstDrain = !(await this.cachedKv("bale-poll-init", false));
     for (let batch = 0; batch < 10; batch++) {
       let updates;
       try {
@@ -8890,8 +8777,8 @@ export class MtProtoState {
         // Admin commands/callbacks plus ordinary messages in a Bale
         // group (group relay; route/enabled/admin checks happen inside).
         const actionable = ((await this.isBaleAdmin(fromId))
-          && ((msg && msgAge < 900) || (cb && !firstDrain)))
-          || (msg && msgAge < 900 && !firstDrain
+          && ((msg && msgAge < 900) || cb))
+          || (msg && msgAge < 900
             && (isGroupChat(msg.chat) || commandOf(msg) === "/id"
               || (commandOf(msg) === "/start"
                 && await this.isRecipient(fromId))));
@@ -8906,7 +8793,6 @@ export class MtProtoState {
         }
       }
       await this.put("bale-update-offset", offset);
-      if (firstDrain) await this.put("bale-poll-init", true);
       if (updates.length < 50) return;
     }
   }
