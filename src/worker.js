@@ -178,6 +178,19 @@ const ZIP_PASSWORD = "1234";
 const ZIP_PASSWORD_FB = 8;
 const ZIP_PASSWORD_TXT_FB = 9;
 const ZIP_PASSWORD_CAPTION = `🔐 رمز زیپ: ${ZIP_PASSWORD}`;
+// Current packaging invariant: zip jobs are fb8 (password zip) or
+// fb9 (.txt outer names); direct jobs carry no fallback level.
+// Anything else is a pre-password-zip job: old posts are not kept
+// compatible, they are discarded cleanly instead of crashing or
+// resending a partial plain set.
+export function isLegacyPackagingJob(job) {
+  if (!job || job.kind) return false;
+  const fb = job.docFallback || 0;
+  return (fb > 0 && fb < ZIP_PASSWORD_FB)
+    || (job.mode === "zip" && fb < ZIP_PASSWORD_FB)
+    || (job.mode === "zip" && job.stage === "stream")
+    || !!job.resumePartIdx || !!job.partSize || !!job.deflated;
+}
 const PAGE = 8;
 const MONITOR_FAST_MS = 10_000; // near-realtime: monitoring on + >=1 locked
 const MONITOR_SLOW_MS = 55_000; // quota-saving fallback otherwise
@@ -291,7 +304,7 @@ export function spannedFinalLine(dataCount) {
   return `📦 برای استخراج این فایل را باز کنید (${faNum(dataCount)} بخش)`;
 }
 export function zipUploadName(base, idx, partCount, fb = 0, spanned = false) {
-  const txtOuter = fb === 3 || fb === 4 || fb === 6 || fb === ZIP_PASSWORD_TXT_FB;
+  const txtOuter = fb === ZIP_PASSWORD_TXT_FB;
   const partTag = `part${String(idx + 1).padStart(3, "0")}`;
   if (spanned && partCount > 1) {
     if (idx >= partCount - 1) {
@@ -304,9 +317,7 @@ export function zipUploadName(base, idx, partCount, fb = 0, spanned = false) {
   return partCount > 1 ? `${base}.${partTag}.${ext}` : `${base}.${ext}`;
 }
 // Split direct-file parts share one persisted random prefix per file
-// (e.g. file_<random>.mp4.part001), never the original filename. A
-// job already mid-split under the old naming keeps its old prefix so
-// reassembly is not broken; only the part-number caption is added.
+// (e.g. file_<random>.mp4.part001), never the original filename.
 // Estimated Bale part count for a prepared job: zip splits the whole
 // archive, direct splits each oversize file. Albums of single-part
 // files are not "multi-part" and never trigger the ask-first flow.
@@ -324,36 +335,16 @@ export function multipartPartCount(job, zipTotal = null) {
   }
   return Math.max(1, parts);
 }
-export function splitPartPrefix(file, started) {
+export function splitPartPrefix(file) {
   if (file.splitPrefix) return file.splitPrefix;
-  if (started) {
-    file.splitPrefix = file.fileName || "file";
-  } else {
-    const m = /\.([A-Za-z0-9]{1,10})$/.exec(file.fileName || "");
-    file.splitPrefix = randomZipBase() + (m ? `.${m[1].toLowerCase()}` : "");
-  }
+  const m = /\.([A-Za-z0-9]{1,10})$/.exec(file.fileName || "");
+  file.splitPrefix = randomZipBase() + (m ? `.${m[1].toLowerCase()}` : "");
   return file.splitPrefix;
 }
-export function splitPartName(file, partIdx, partCount, fb = 0, started = false) {
+export function splitPartName(file, partIdx, partCount) {
+  if (partCount <= 1) return file.fileName;
   const partTag = `part${String(partIdx + 1).padStart(3, "0")}`;
-  if (partCount <= 1) {
-    if (!fb) return file.fileName;
-    if (!file.splitPrefix) file.splitPrefix = randomZipBase();
-    const base = file.splitPrefix.replace(/\.[^.]+$/, "");
-    return fb >= 3 ? `${base}.txt` : `${base}.bin`;
-  }
-  const prefix = splitPartPrefix(file, started);
-  if (!fb) return `${prefix}.${partTag}`;
-  // Fallback packaging keeps a random base even for legacy in-flight
-  // jobs whose fb0 prefix is still the original filename.
-  if (!/^file_[0-9a-f]{16}(\.|$)/.test(prefix)) {
-    if (!file.splitFbBase) file.splitFbBase = randomZipBase();
-    return fb >= 3
-      ? `${file.splitFbBase}.${partTag}.txt`
-      : `${file.splitFbBase}.${partTag}.bin`;
-  }
-  const base = prefix.replace(/\.[^.]+$/, "");
-  return fb >= 3 ? `${base}.${partTag}.txt` : `${base}.${partTag}.bin`;
+  return `${splitPartPrefix(file)}.${partTag}`;
 }
 export function quotaRescueLevel(count, limit = QUOTA_DAILY_WRITES) {
   const pct = limit ? count / limit * 100 : 0;
@@ -1963,7 +1954,7 @@ export class MtProtoState {
       if (album && !r.albumDone && r.next >= album.start
           && r.next < album.start + album.count) {
         if (r.next > album.start) {
-          // Legacy resume mid-album: earlier items already went as
+          // Partial album already advanced: earlier items went as
           // singles; finish the rest the same way, no re-send.
           r.albumDone = true;
         } else {
@@ -4397,13 +4388,6 @@ export class MtProtoState {
       : specials.length ? "direct"
       : (job.forceEncrypted || this.zipEnabled(ch) || extZip) ? "zip" : "direct";
     if (job.forceEncrypted) job.docFallback = ZIP_PASSWORD_FB;
-    if (job.resumePartIdx && job.mode === "zip") {
-      // Recovery of a multipart post whose first parts already
-      // reached Bale: skip the ask-first flow, resume at that part,
-      // and do not fan out an incomplete part set to recipients.
-      job.pendingClicked = true;
-      job.shareToOthers = false;
-    }
     if (job.hasSticker && job.mode !== "zip") {
       job.captionFollowUp = caption;
       job.captionFollowUpSent = false;
@@ -4509,14 +4493,6 @@ export class MtProtoState {
     job.fileIdx = 0;
     job.partIdx = 0;
     job.textIdx = 0;
-    if (job.resumePartIdx && job.mode === "zip"
-        && job.stage === "stream") {
-      job.partIdx = job.resumePartIdx;
-      job.partSentCursor = `0:${job.resumePartIdx}`;
-      job.crcRebuildIdx = 0;
-      job.crcRebuildUntil = job.resumePartIdx;
-      delete job.resumePartIdx;
-    }
     await this.saveJob(job);
   }
 
@@ -4761,10 +4737,6 @@ export class MtProtoState {
     await this.saveJob(job, true);
   }
   async downloadStep(job) {
-    if (job.mode === "zip" && !job.encDownload && !job.encrypted
-        && (job.files || []).every((f) => !f.downloaded)) {
-      job.encDownload = true; job.docFallback = ZIP_PASSWORD_FB;
-    }
     if (!job.baleCache && !job.directLink
         && (job.mode === "direct" || job.mode === "sticker")) {
       const hits = await this.baleCacheLookup(job.files || []);
@@ -4810,7 +4782,7 @@ export class MtProtoState {
         if (file.done) job.fileIdx++;
         if (job.fileIdx >= job.files.length) {
           job.stage = "upload"; job.fileIdx = 0;
-          job.partIdx = job.resumePartIdx || 0; delete job.resumePartIdx;
+          job.partIdx = 0;
           await this.saveJob(job);
           return;
         }
@@ -4936,7 +4908,7 @@ export class MtProtoState {
       if (job.fileIdx >= job.files.length) {
         job.stage = "upload";
         job.fileIdx = 0; // upload indexes files from the start again
-        job.partIdx = job.resumePartIdx || 0; delete job.resumePartIdx;
+        job.partIdx = 0;
         this.closeDownloadPool();
         await this.saveJob(job, true);
         return;
@@ -4988,13 +4960,11 @@ export class MtProtoState {
   // file at every flush, so a crash redoes at most the buffered
   // bytes and re-encrypts them identically (same header/keys).
   encActive(job) {
-    return !!(job && job.encDownload && job.mode === "zip"
-      && (job.docFallback || 0) >= ZIP_PASSWORD_FB);
+    return !!(job && job.encDownload && job.mode === "zip");
   }
   async initEncFile(job, i) {
     const file = job.files[i];
     if (!this.encActive(job) || file.encStarted) return;
-    job.rawRowSize = ROW_NEW;
     const { keys, step } = this.zipCryptoKeys(ZIP_PASSWORD);
     const header = new Uint8Array(12);
     crypto.getRandomValues(header.subarray(0, 11));
@@ -5006,7 +4976,7 @@ export class MtProtoState {
       headEnc[j] = header[j] ^ k;
       step(header[j]);
     }
-    this.storeRawChunk(job, 200 + i, 0, headEnc, job.rawRowSize);
+    this.storeRawChunk(job, 200 + i, 0, headEnc, ROW_NEW);
     file.encKeys = [...keys];
     file.encStarted = true;
     await this.saveJob(job, true);
@@ -5052,7 +5022,6 @@ export class MtProtoState {
       await this.saveJob(job);
       return true;
     }
-    job.rawRowSize = ROW_NEW;
     const deadline = Date.now() + 7_000;
     let st = job.encryptState || { i: 0, keys: null, offset: 0, outOff: 0 };
     while (st.i < job.files.length) {
@@ -5069,7 +5038,7 @@ export class MtProtoState {
           headEnc[j] = header[j] ^ k;
           step(header[j]);
         }
-        this.storeRawChunk(job, 200 + st.i, 0, headEnc, job.rawRowSize);
+        this.storeRawChunk(job, 200 + st.i, 0, headEnc, ROW_NEW);
         st = { i: st.i, keys: [...keys], offset: 0, outOff: 12 };
       }
       const keys = st.keys;
@@ -5092,7 +5061,7 @@ export class MtProtoState {
           enc[j] = data[j] ^ k;
           step(data[j]);
         }
-        this.storeRawChunk(job, 200 + st.i, st.outOff, enc, job.rawRowSize);
+        this.storeRawChunk(job, 200 + st.i, st.outOff, enc, ROW_NEW);
         st.outOff += enc.length;
         doneBytes += enc.length;
         st.offset = end;
@@ -5125,33 +5094,27 @@ export class MtProtoState {
         ? `${replyLinkLine(this.replyLinkFor(job))}\n` : "")
       + `\n${job.caption || ""}\n`;
     const postBytes = enc.encode(postText);
-    const passwordZip = (job.docFallback || 0) >= ZIP_PASSWORD_FB;
     const postCrc = crcUpdate(0, postBytes);
     entries.push({
       name: "post.txt",
-      flags: passwordZip ? 0x0801 : 0x0800,
-      size: passwordZip ? postBytes.length + 12 : postBytes.length,
+      flags: 0x0801,
+      size: postBytes.length + 12,
       uncompSize: postBytes.length,
       crc: postCrc,
-      inline: passwordZip
-        ? this.zipCryptoEncrypt(ZIP_PASSWORD, postCrc, postBytes)
-        : postBytes,
+      inline: this.zipCryptoEncrypt(ZIP_PASSWORD, postCrc, postBytes),
     });
     job.files.forEach((f, i) => {
-      const encrypted = (job.docFallback || 0) >= ZIP_PASSWORD_FB;
       entries.push({
-        flags: (encrypted ? 0x0801 : 0x0800) | ((opts.descriptor || (encrypted && job.encDownload)) ? 0x0008 : 0),
+        flags: 0x0801 | (job.encDownload ? 0x0008 : 0),
         // Blocked inner extension renamed (.apk -> .bin, same length)
         // so Bale's scan of the central directory cannot reject it.
-        name: (job.docFallback || 0) >= 2
-          ? neutralInnerName(f.fileName || `file_${i + 1}`)
-          : (f.fileName || `file_${i + 1}`),
-        size: encrypted ? f.size + 12 : f.size,
+        name: neutralInnerName(f.fileName || `file_${i + 1}`),
+        size: f.size + 12,
         uncompSize: f.size,
         method: 0,
         crc: f.crc >>> 0,
         fileIdx: i,
-        rawFileIdx: encrypted ? 200 + i : null,
+        rawFileIdx: 200 + i,
       });
     });
     // Dedupe names.
@@ -5166,7 +5129,7 @@ export class MtProtoState {
     }
     const segments = [];
     const spanned = !!opts.spanned;
-    const partSize = opts.partSize || job.partSize || PART;
+    const partSize = PART;
     let offset = 0;
     if (spanned) {
       // Spanning signature at the very start of disk 0.
@@ -5181,11 +5144,11 @@ export class MtProtoState {
       local.setUint32(0, 0x04034b50, true);
       local.setUint16(4, 20, true);
       local.setUint16(6, e.flags || 0x0800, true); // UTF-8 names
-      local.setUint16(8, e.method || 0, true); // stored or deflate
+      local.setUint16(8, e.method || 0, true); // stored
       // Streaming stored ZIP: CRC/sizes are not known before the
       // download, so local header carries zeros + flag bit 3 and a
       // data descriptor after the entry data carries the real values.
-      const descriptor = !!((opts.descriptor || (job.encDownload && (job.docFallback || 0) >= ZIP_PASSWORD_FB)) && !e.inline);
+      const descriptor = !!(job.encDownload && !e.inline);
       local.setUint32(14, descriptor ? 0 : e.crc, true);
       local.setUint32(18, descriptor ? 0 : e.size, true);
       local.setUint32(22, descriptor ? 0 : (e.uncompSize || e.size), true);
@@ -5234,7 +5197,7 @@ export class MtProtoState {
       cd.setUint16(28, nameBytes.length, true);
       cd.setUint16(34, e.diskStart || 0, true);
       cd.setUint32(42, e.localOffsetDisk ?? e.localOffset, true);
-      if ((opts.descriptor || (job.encDownload && (job.docFallback || 0) >= ZIP_PASSWORD_FB)) && !e.inline) {
+      if (job.encDownload && !e.inline) {
         // Central CRC is only final after the last data part is
         // downloaded; materialize these bytes at part-build time.
         segments.push({ start: coff, centralEntry: e, nameBytes,
@@ -5361,93 +5324,20 @@ export class MtProtoState {
     b.setUint32(12, uncompSize, true);
     return new Uint8Array(b.buffer);
   }
-  // Materialize one streaming ZIP part (<=15MiB) in memory. CRC is
-  // tracked tentatively and committed by the caller only after Bale
-  // confirms the part, so a retry recomputes the same bytes.
-  async materializeStreamZipPart(job, partIdx, baseCrc = null) {
-    const { segments, total, partCount: segPartCount } = this.zipSegments(job,
-      { descriptor: true, spanned: !!job.spannedZip });
-    const partSize = job.partSize || PART;
-    const start = partIdx * partSize;
-    const end = Math.min(total, start + partSize);
-    const parts = [];
-    const crcCommit = new Map();
-    const tentative = new Map();
-    const crcOf = (i) => tentative.has(i) ? tentative.get(i)
-      : (baseCrc && baseCrc.has(i)) ? baseCrc.get(i)
-      : { crc: job.files[i].crc || 0, upTo: job.files[i].crcUpTo || 0 };
-    for (const seg of segments) {
-      const segSize = seg.data ? seg.data.length : seg.size;
-      const segEnd = seg.start + segSize;
-      const from = Math.max(start, seg.start);
-      const to = Math.min(end, segEnd);
-      if (from >= to) continue;
-      if (seg.data) {
-        parts.push(seg.data.subarray(from - seg.start, to - seg.start));
-      } else if (seg.centralEntry) {
-        const st = crcOf(seg.centralEntry.fileIdx);
-        const bytes = this.centralBytes(seg.centralEntry, seg.nameBytes, st.crc);
-        parts.push(bytes.subarray(from - seg.start, to - seg.start));
-      } else if (seg.descriptorFileIdx !== undefined) {
-        const i = seg.descriptorFileIdx;
-        const st = crcOf(i);
-        const desc = this.descriptorBytes(st.crc, seg.compSize, seg.uncompSize);
-        parts.push(desc.subarray(from - seg.start, to - seg.start));
-      } else {
-        const i = seg.fileIdx;
-        const data = await this.downloadRange(job, i,
-          from - seg.start, to - seg.start);
-        parts.push(data);
-        const st = { ...crcOf(i) };
-        const dataStart = from - seg.start;
-        if (to - seg.start > st.upTo) {
-          const skip = Math.max(0, st.upTo - dataStart);
-          st.crc = crcUpdate(st.crc, data.subarray(skip));
-          st.upTo = to - seg.start;
-          tentative.set(i, st);
-          crcCommit.set(i, st);
-        }
-      }
-    }
-    return { parts, total, partCount: segPartCount, crcCommit };
-  }
-  commitStreamCrc(job, commitMap = null) {
-    const commit = commitMap
-      || (this.streamCrcCommit && this.streamCrcCommit.get(job.id));
-    if (!commit) return;
-    for (const [i, st] of commit) {
-      if (job.files[i]) {
-        job.files[i].crc = st.crc;
-        job.files[i].crcUpTo = st.upTo;
-        job.files[i].downloaded = Math.max(job.files[i].downloaded || 0, st.upTo);
-      }
-    }
-    if (this.streamCrcCommit) this.streamCrcCommit.delete(job.id);
-  }
   // Bale packaging fallback beyond neutral name needs stored bytes
   // (password): drop streaming, re-download into temp rows.
-  switchToStoredDownload(job, opts = {}) {
+  switchToStoredDownload(job) {
     job.stage = "download";
     job.fileIdx = 0;
-    if (opts.preservePartIdx) {
-      // Same part boundaries (inner-rename fb2): already-delivered
-      // parts stay valid; resume upload at the first undelivered
-      // part instead of resending part 1..N (live duplicate bug).
-      job.resumePartIdx = job.partIdx || 0;
-    } else {
-      job.partIdx = 0;
-      delete job.resumePartIdx;
-      delete job.partDone; delete job.partSentIds;
-      delete job.partSentCursor;
-    }
-    delete job.partSize;
+    job.partIdx = 0;
+    delete job.partDone; delete job.partSentIds;
+    delete job.partSentCursor;
     delete job.encrypted; delete job.encryptState;
     if (job.mode === "zip") job.encDownload = true;
     for (const f of job.files || []) {
-      f.downloaded = 0; f.done = false; f.crc = 0; delete f.crcUpTo;
+      f.downloaded = 0; f.done = false; f.crc = 0;
       delete f.encKeys; delete f.encStarted;
     }
-    if (this.streamCrcCommit) this.streamCrcCommit.delete(job.id);
     this.closeDownloadPool();
   }
   // Packaging restart (boundaries/bytes change): the previously
@@ -5462,7 +5352,6 @@ export class MtProtoState {
     job.sentIds = [];
     job.partIdx = 0;
     delete job.partDone; delete job.partSentIds; delete job.partSentCursor;
-    delete job.resumePartIdx;
     if (this.partPrefetch) this.partPrefetch.delete(job.id);
     console.error("packaging restart", job.id, reason,
       "restarts", job.fbRestarts, "deleting superseded", ids.length);
@@ -5476,9 +5365,8 @@ export class MtProtoState {
   zipPartBytes(job, partIdx) {
     const { segments, total, partCount: segPartCount } = this.zipSegments(job,
       { spanned: !!job.spannedZip });
-    const partSize = job.partSize || PART;
-    const start = partIdx * partSize;
-    const end = Math.min(total, start + partSize);
+    const start = partIdx * PART;
+    const end = Math.min(total, start + PART);
     const parts = [];
     for (const seg of segments) {
       const segSize = seg.data ? seg.data.length : seg.size;
@@ -5498,8 +5386,7 @@ export class MtProtoState {
         parts.push(desc.subarray(from - seg.start, to - seg.start));
       } else if (seg.rawFileIdx !== null && seg.rawFileIdx !== undefined) {
         parts.push(this.readRangeRaw(job, seg.rawFileIdx,
-          from - seg.start, to - seg.start,
-          job.rawRowSize || 1024 * 1024));
+          from - seg.start, to - seg.start, ROW_NEW));
       } else {
         parts.push(this.readRange(job, seg.fileIdx, from - seg.start, to - seg.start));
       }
@@ -5601,26 +5488,13 @@ export class MtProtoState {
   }
   zipPartCount(job) {
     return this.zipSegments(job,
-      { descriptor: job.stage === "stream",
-        spanned: !!job.spannedZip }).partCount;
+      { spanned: !!job.spannedZip }).partCount;
   }
-  async prepareZipPartDesc(job, idx, baseCrc = null) {
+  async prepareZipPartDesc(job, idx) {
     const fb = job.docFallback || 0;
-    let parts, partCount, crcCommit = null;
-    if (job.stage === "stream") {
-      const pf = this.partPrefetch && this.partPrefetch.get(job.id);
-      let mat = null;
-      if (pf && pf.kind === "zip" && pf.partIdx === idx && pf.fb === fb) {
-        this.partPrefetch.delete(job.id);
-        mat = await pf.promise.catch(() => null);
-      }
-      if (!mat) mat = await this.materializeStreamZipPart(job, idx, baseCrc);
-      ({ parts, partCount, crcCommit } = mat);
-    } else {
-      ({ parts, partCount } = this.zipPartBytes(job, idx));
-    }
+    const { parts, partCount } = this.zipPartBytes(job, idx);
     if (!job.zipBase) job.zipBase = randomZipBase();
-    return { kind: "zip", fileIdx: 0, idx, partCount, parts, crcCommit, fb,
+    return { kind: "zip", fileIdx: 0, idx, partCount, parts, fb,
       key: this.partKey(0, idx),
       nextKey: idx + 1 < partCount ? this.partKey(0, idx + 1) : null };
   }
@@ -5628,12 +5502,11 @@ export class MtProtoState {
   // jobs: data disks are numbered بخش X از Y (Y = data disks), the
   // small final .zip disk carries the extraction instruction.
   zipCaptionParts(job, idx, partCount, fb) {
-    const txtOuter = fb === 3 || fb === 4 || fb === 6
-      || fb === ZIP_PASSWORD_TXT_FB;
+    const txtOuter = fb === ZIP_PASSWORD_TXT_FB;
     const spanned = !!job.spannedZip && partCount > 1;
     const isFinal = spanned && idx >= partCount - 1;
     const notes = [];
-    if (idx === 0 && fb >= 2) {
+    if (idx === 0) {
       const renamed = (job.files || [])
         .filter((f) => neutralInnerName(f.fileName || "") !== (f.fileName || ""))
         .map((f) => `${f.fileName} ← ${neutralInnerName(f.fileName)}`);
@@ -5641,7 +5514,7 @@ export class MtProtoState {
         notes.push(`⚠️ نام فایل داخل زیپ تغییر کرده (${renamed.join("، ")}). بعد از استخراج، پسوند را به حالت اول برگردان.`);
       }
     }
-    if (fb >= ZIP_PASSWORD_FB) notes.push(ZIP_PASSWORD_CAPTION);
+    notes.push(ZIP_PASSWORD_CAPTION);
     if (isFinal) {
       notes.push(txtOuter
         ? "⚠️ پسوند فایل‌ها .txt است؛ .txt را از همه بردار تا بخش‌ها .z01 و… و این فایل .zip شود، همه را در یک پوشه بگذار و این فایل زیپ را با ZArchiver یا RAR یا 7-Zip باز کن."
@@ -5658,8 +5531,7 @@ export class MtProtoState {
   }
   zipPartForm(job, desc) {
     const fb = desc.fb;
-    const txtOuter = fb === 3 || fb === 4 || fb === 6
-      || fb === ZIP_PASSWORD_TXT_FB;
+    const txtOuter = fb === ZIP_PASSWORD_TXT_FB;
     const mime = txtOuter ? "text/plain" : "application/zip";
     const name = zipUploadName(job.zipBase, desc.idx, desc.partCount,
       fb, !!job.spannedZip);
@@ -5676,7 +5548,6 @@ export class MtProtoState {
   }
   async prepareDirectPartDesc(job, fileIdx, idx) {
     const file = job.files[fileIdx];
-    const fb = job.docFallback || 0;
     const partCount = Math.max(1, Math.ceil(file.size / PART));
     const start = idx * PART;
     const end = Math.min(file.size, start + PART);
@@ -5692,27 +5563,20 @@ export class MtProtoState {
     } else {
       data = this.readRange(job, fileIdx, start, end);
     }
-    const name = splitPartName(file, idx, partCount, fb, idx > 0);
+    const name = splitPartName(file, idx, partCount);
     const nextKey = idx + 1 < partCount ? this.partKey(fileIdx, idx + 1)
       : (fileIdx + 1 < (job.files || []).length
         ? this.partKey(fileIdx + 1, 0) : null);
-    return { kind: "direct", fileIdx, idx, partCount, data, file, fb, name,
+    return { kind: "direct", fileIdx, idx, partCount, data, file, name,
       key: this.partKey(fileIdx, idx), nextKey };
   }
   directPartForm(job, desc) {
-    const fb = desc.fb;
-    const blobMime = fb >= 1
-      ? (fb >= 3 ? "text/plain" : "application/octet-stream")
-      : (desc.file.mime || "application/octet-stream");
+    const blobMime = desc.file.mime || "application/octet-stream";
     const form = new FormData();
     form.append("chat_id", this.adminId());
     form.append("document",
       new Blob([desc.data], { type: blobMime }), desc.name);
-    const notes = [];
-    if (fb >= 1 && desc.idx === 0) {
-      notes.push(`⚠️ بله فایل «${desc.file.fileName}» را با نام اصلی رد کرد؛ با نام جایگزین ارسال شد.`);
-    }
-    form.append("caption", this.captionFor(job, notes.join("\n"),
+    form.append("caption", this.captionFor(job, "",
       zipPartLine(desc.idx, desc.partCount)));
     if (desc.fileIdx >= (job.files || []).length - 1
         && desc.idx >= desc.partCount - 1 && this.deleteButton(job)) {
@@ -5721,19 +5585,10 @@ export class MtProtoState {
     return form;
   }
   startPartPrefetch(job, desc) {
-    // Pipeline: fetch the part after the pair while both upload.
+    // Pipeline: fetch the direct part after the pair while both upload.
     // Buffered parts are capped at 3 (pair + this prefetch).
     if (!this.partPrefetch) this.partPrefetch = new Map();
-    if (desc.kind === "zip") {
-      const idx = desc.idx + 1;
-      if (idx >= desc.partCount || job.stage !== "stream") return;
-      const promise = this.materializeStreamZipPart(job, idx, desc.crcCommit);
-      promise.catch(() => {});
-      this.partPrefetch.set(job.id,
-        { kind: "zip", partIdx: idx, fb: desc.fb, promise });
-      return;
-    }
-    if (job.stage !== "stream") return;
+    if (desc.kind !== "direct" || job.stage !== "stream") return;
     let fileIdx = desc.fileIdx, idx = desc.idx + 1;
     if (idx >= desc.partCount) { fileIdx++; idx = 0; }
     const nf = (job.files || [])[fileIdx];
@@ -5753,11 +5608,9 @@ export class MtProtoState {
   // bytes; a permission_denied restarts once as the same password
   // zip with .txt outer names, deleting the superseded set.
   async uploadPairStep(job) {
-    if (job.crcRebuildUntil
-        && (job.crcRebuildIdx || 0) < job.crcRebuildUntil) return null;
     const fb = job.docFallback || 0;
-    if ((fb > 2 && fb < ZIP_PASSWORD_FB) || job.baleCache) return null;
-    if (job.mode === "zip" && fb >= ZIP_PASSWORD_FB && !job.encrypted) {
+    if (job.baleCache) return null;
+    if (job.mode === "zip" && !job.encrypted) {
       return null; // single path runs prepareEncrypted first
     }
     if (job.stage !== "stream" && job.stage !== "upload") return null;
@@ -5803,7 +5656,7 @@ export class MtProtoState {
         // Download/materialize part N+1 during part N's upload and
         // the stagger, then start its upload a bit later.
         d2 = kind === "zip"
-          ? await this.prepareZipPartDesc(job, idx + 1, d1.crcCommit)
+          ? await this.prepareZipPartDesc(job, idx + 1)
           : await this.prepareDirectPartDesc(job, fileIdx, idx + 1);
         await waitStagger();
         this.startPartPrefetch(job, d2);
@@ -5821,8 +5674,7 @@ export class MtProtoState {
       if (s.status === "fulfilled") {
         anySuccess = true;
         const label = kind === "zip"
-          ? `sendDocument(zip${fb ? `-fb${fb}` : ""})`
-          : (fb ? `sendDocument(fb${fb})` : "sendDocument");
+          ? `sendDocument(zip-fb${fb})` : "sendDocument";
         await this.recordPartDelivery(job, desc.key, desc.nextKey,
           label, s.value);
       } else {
@@ -5836,13 +5688,6 @@ export class MtProtoState {
             firstError = s.reason;
           }
         } else if (!firstError) firstError = s.reason;
-      }
-    }
-    if (kind === "zip") {
-      if (settled[1].status === "fulfilled" && d2) {
-        this.commitStreamCrc(job, d2.crcCommit);
-      } else if (settled[0].status === "fulfilled") {
-        this.commitStreamCrc(job, d1.crcCommit);
       }
     }
     const bothOk = settled.every((s) => s.status === "fulfilled");
@@ -5861,7 +5706,6 @@ export class MtProtoState {
         // Password zip itself denied: same password zip, .txt outer
         // names, superseded set deleted — never a plain set.
         job.docFallback = ZIP_PASSWORD_TXT_FB;
-        delete job.partSize;
         await this.restartPackaging(job, "pair-password-zip-txt");
       } else if (kind === "direct") {
         // Direct file denied: straight to password zip, no plain
@@ -5870,14 +5714,8 @@ export class MtProtoState {
         job.docFallback = ZIP_PASSWORD_FB;
         job.spannedZip = job.totalSize > PART;
         job.fileIdx = 0;
-        delete job.partSize;
         if (job.stage === "stream") this.switchToStoredDownload(job);
         await this.restartPackaging(job, "pair-direct-to-password-zip");
-      } else if (kind === "zip" && fb < ZIP_PASSWORD_FB) {
-        // Legacy plain-zip job denied: password zip once.
-        job.docFallback = ZIP_PASSWORD_FB;
-        delete job.partSize;
-        await this.restartPackaging(job, "pair-legacy-to-password-zip");
       }
       // fb9 denied: no further packaging; permanent-error path parks.
       if (this.partPrefetch) this.partPrefetch.delete(job.id);
@@ -6024,93 +5862,23 @@ export class MtProtoState {
       return this.finishUpload(job);
     }
     if (job.mode === "zip") {
-      // Legacy plain-zip job that has not delivered any part yet
-      // converts to password zip; a set already partly delivered
-      // finishes as-is so its parts stay one consistent archive.
-      if ((job.docFallback || 0) < ZIP_PASSWORD_FB
-          && !(job.sentIds || []).length && !(job.partIdx || 0)) {
-        job.docFallback = ZIP_PASSWORD_FB;
-        delete job.partSize;
-        if (job.stage === "stream") this.switchToStoredDownload(job);
-        await this.saveJob(job, true);
-        return false;
-      }
       const fb = job.docFallback || 0;
-      if (job.stage === "stream" && fb >= 2) {
-        // Inner-rename/password packaging needs stored bytes.
-        // fb2/fb3 keep the same part boundaries: delivered parts
-        // stay valid, resume at the first undelivered part.
-        this.switchToStoredDownload(job, { preservePartIdx: fb <= 3 });
-        await this.saveJob(job, true);
-        return false;
-      }
+      let parts, partCount;
       try {
-        if (fb >= 5 && fb < ZIP_PASSWORD_FB) {
-          // Legacy deflate-packaging job (path removed): restart as
-          // one complete password-zip set, superseded parts deleted.
-          job.docFallback = ZIP_PASSWORD_FB;
-          delete job.deflated; delete job.deflateSizes; delete job.partSize;
-          await this.restartPackaging(job, "legacy-deflate-to-password-zip");
-          if (job.stage === "stream") this.switchToStoredDownload(job);
-          await this.saveJob(job, true);
-          return false;
-        }
-        if (fb >= ZIP_PASSWORD_FB && !job.encrypted) {
+        if (!job.encrypted) {
           const ready = await this.prepareEncrypted(job);
           if (!ready) return false; // chunked encrypt slice done
         }
+        ({ parts, partCount } = this.zipPartBytes(job, job.partIdx));
       } catch (err) {
         if (!/temp chunk missing/.test(String(err && err.message))) throw err;
-        // Stored bytes gone (e.g. recovered job): re-download, keep
-        // the fallback level, never park on missing temp chunks.
+        // Stored bytes gone: re-download as one fresh set; the
+        // superseded parts are deleted so nothing duplicates.
         console.error("temp chunks missing, re-download", job.id, "fb", fb);
-        delete job.encrypted; delete job.encryptState;
-        this.switchToStoredDownload(job, { preservePartIdx: fb <= 3 });
+        await this.restartPackaging(job, "temp-chunk-missing");
+        this.switchToStoredDownload(job);
         await this.saveJob(job, true);
         return false;
-      }
-      if (job.stage === "stream" && job.crcRebuildUntil
-          && (job.crcRebuildIdx || 0) < job.crcRebuildUntil) {
-        const mat = await this.materializeStreamZipPart(
-          job, job.crcRebuildIdx || 0);
-        this.commitStreamCrc(job, mat.crcCommit);
-        job.crcRebuildIdx = (job.crcRebuildIdx || 0) + 1;
-        if (job.crcRebuildIdx >= job.crcRebuildUntil) {
-          delete job.crcRebuildIdx;
-          delete job.crcRebuildUntil;
-        }
-        await this.saveJob(job, true);
-        return false;
-      }
-      let parts, partCount, crcCommit = null;
-      if (job.stage === "stream") {
-        // Pipeline: use the part prefetched during the previous
-        // part's Bale upload when it matches; a failed prefetch is
-        // discarded and the part is materialized fresh.
-        const pf = this.partPrefetch && this.partPrefetch.get(job.id);
-        let mat = null;
-        if (pf && pf.kind === "zip" && pf.partIdx === job.partIdx
-            && pf.fb === fb) {
-          this.partPrefetch.delete(job.id);
-          mat = await pf.promise.catch(() => null);
-        }
-        if (!mat) mat = await this.materializeStreamZipPart(job, job.partIdx);
-        ({ parts, partCount, crcCommit } = mat);
-        if (!this.streamCrcCommit) this.streamCrcCommit = new Map();
-        this.streamCrcCommit.set(job.id, crcCommit);
-        // Prefetch next part while this one uploads (max 2 parts in
-        // RAM). CRC base = this part's tentative commit, so the
-        // prefetched bytes/descriptor CRC are exact.
-        if (job.partIdx + 1 < partCount) {
-          if (!this.partPrefetch) this.partPrefetch = new Map();
-          const promise = this.materializeStreamZipPart(
-            job, job.partIdx + 1, crcCommit);
-          promise.catch(() => {});
-          this.partPrefetch.set(job.id,
-            { kind: "zip", partIdx: job.partIdx + 1, fb, promise });
-        }
-      } else {
-        ({ parts, partCount } = this.zipPartBytes(job, job.partIdx));
       }
       // Every zip is password-protected (ZIP_PASSWORD in caption).
       // The outer filename is always a neutral random string, never
@@ -6121,8 +5889,7 @@ export class MtProtoState {
         job.zipBase = randomZipBase();
         await this.saveJob(job, true); // persist before first send
       }
-      const txtOuter = fb === 3 || fb === 4 || fb === 6
-        || fb === ZIP_PASSWORD_TXT_FB;
+      const txtOuter = fb === ZIP_PASSWORD_TXT_FB;
       const mime = txtOuter ? "text/plain" : "application/zip";
       const name = zipUploadName(job.zipBase, job.partIdx, partCount,
         fb, !!job.spannedZip);
@@ -6145,16 +5912,11 @@ export class MtProtoState {
       try {
         result = await this.bale("sendDocument", null, form);
       } catch (err) {
-        if (isBalePermissionDenied(err) && fb < ZIP_PASSWORD_TXT_FB) {
-          // No plain-zip ladder: a denied password zip retries once
-          // as the same password zip with .txt outer names (the
-          // superseded set is deleted from chat); a denied legacy
-          // plain set jumps straight to password zip.
-          job.docFallback = fb >= ZIP_PASSWORD_FB
-            ? ZIP_PASSWORD_TXT_FB : ZIP_PASSWORD_FB;
-          delete job.partSize;
-          await this.restartPackaging(job,
-            fb >= ZIP_PASSWORD_FB ? "password-zip-txt" : "legacy-to-password-zip");
+        if (isBalePermissionDenied(err) && fb === ZIP_PASSWORD_FB) {
+          // A denied password zip retries once as the same password
+          // zip with .txt outer names (superseded set deleted).
+          job.docFallback = ZIP_PASSWORD_TXT_FB;
+          await this.restartPackaging(job, "password-zip-txt");
           if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale zip permission_denied, fallback level",
             job.docFallback, "part", job.partIdx);
@@ -6165,8 +5927,7 @@ export class MtProtoState {
       }
       await this.recordPartDelivery(job, this.partKey(0, job.partIdx),
         job.partIdx + 1 < partCount ? this.partKey(0, job.partIdx + 1) : null,
-        `sendDocument(zip${fb ? `-fb${fb}` : ""})`, result);
-      this.commitStreamCrc(job);
+        `sendDocument(zip-fb${fb})`, result);
       job.partIdx++;
       job.attempts = 0;
       if (job.partIdx >= partCount) return this.completeJob(job);
@@ -6344,25 +6105,16 @@ export class MtProtoState {
         if (file.title) extra.title = file.title;
         if (file.performer) extra.performer = file.performer;
       }
-      // Permission-denied fallback ladder (job.docFallback): 1 neutral
-      // name, 2 sendDocument neutral .bin, 3 sendDocument neutral .txt.
-      const fb = job.docFallback || 0;
-      if (fb >= 2) { method = "sendDocument"; field = "document"; }
-      attempts.push({ method, field,
-        label: fb ? `${method}(fb${fb})` : method, extra: fb >= 2 ? {} : extra });
+      attempts.push({ method, field, label: method, extra });
     }
-    const fb = job.docFallback || 0;
     // Split parts: random persisted prefix + part-number caption on
-    // EVERY part (like zip). In-flight splits keep their old prefix.
+    // EVERY part (like zip).
     const hadPrefix = !!file.splitPrefix;
-    const name = splitPartName(file, job.partIdx, partCount, fb,
-      job.partIdx > 0);
+    const name = splitPartName(file, job.partIdx, partCount);
     if (!hadPrefix && file.splitPrefix) {
       await this.saveJob(job, true); // persist before first send
     }
-    const blobMime = fb >= 1
-      ? (fb >= 3 ? "text/plain" : "application/octet-stream")
-      : (file.mime || "application/octet-stream");
+    const blobMime = file.mime || "application/octet-stream";
     let result = null, usedLabel = null, lastErr = null;
     for (const attempt of attempts) {
       const form = new FormData();
@@ -6380,9 +6132,7 @@ export class MtProtoState {
       if (attempt.method !== "sendSticker"
           && (partCount > 1
             || (!job.hasSticker && (job.fileIdx || 0) === 0 && job.partIdx === 0))) {
-        const notes = [];
-        if (fb >= 1 && job.partIdx === 0) notes.push(`⚠️ بله فایل «${file.fileName}» را با نام اصلی رد کرد؛ با نام جایگزین ارسال شد.`);
-        form.append("caption", this.captionFor(job, notes.join("\n"),
+        form.append("caption", this.captionFor(job, "",
           partCount > 1 ? zipPartLine(job.partIdx, partCount) : ""));
       }
       // 🗑 on the last part of the last file (sticker jobs carry it on
@@ -6412,7 +6162,6 @@ export class MtProtoState {
           job.spannedZip = job.totalSize > PART;
           if (job.stage === "stream") this.switchToStoredDownload(job);
           job.fileIdx = 0;
-          delete job.partSize;
           await this.restartPackaging(job, "direct-to-password-zip");
           if (this.partPrefetch) this.partPrefetch.delete(job.id);
           console.error("bale direct permission_denied, fallback level",
@@ -6436,7 +6185,7 @@ export class MtProtoState {
     } else {
       await this.recordDelivery(job, usedLabel, result);
     }
-    if (partCount === 1 && !(job.docFallback > 0)) {
+    if (partCount === 1) {
       const used = attempts.find((a) => a.label === usedLabel) || attempts[0];
       await this.baleCacheStore(file, used.method, used.field, result);
     }
@@ -6485,6 +6234,12 @@ export class MtProtoState {
     if (this.processingJobs.has(job.id)) return;
     this.processingJobs.add(job.id);
     try {
+      if (isLegacyPackagingJob(job)) {
+        console.log("discarding legacy packaging job", job.id,
+          job.mode || "-", job.docFallback || 0);
+        await this.deleteJob(job);
+        return;
+      }
       if (job.kind === "group-relay") {
         if (job.stage === "relay-download") await this.relayDownloadStep(job);
         else await this.relayUploadStep(job);
@@ -6682,7 +6437,7 @@ export class MtProtoState {
   // Bounded recovery of specific messages of one locked channel
   // (e.g. posts that crashed the parser before a fix). Dedupe by
   // delivery record + queue; each message its own job, oldest first.
-  async recoverMessages(channelId, msgIds, opts = {}) {
+  async recoverMessages(channelId, msgIds) {
     const channels = await this.channels();
     const ch = channels.find((c) => String(c.id) === String(channelId));
     if (!ch) return { ok: false, error: "channel not found" };
@@ -6704,9 +6459,8 @@ export class MtProtoState {
       if (await this.isDelivered(ch.id, id)) {
         skipped.push({ id, reason: "delivered" }); continue;
       }
-      await this.enqueue({ channelId: ch.id, title: ch.title, username: ch.username || null, messages: [m],
-        ...(opts.resumePartIdx
-          ? { resumePartIdx: Number(opts.resumePartIdx) } : {}) });
+      await this.enqueue({ channelId: ch.id, title: ch.title,
+        username: ch.username || null, messages: [m] });
       // Clear the parked record for this message, if any.
       const parked = await this.listKv({ prefix: "parked:" });
       for (const [key, rec] of parked.entries()) {
@@ -7926,7 +7680,7 @@ export class MtProtoState {
   // One step of a Bale admin flow. Returns true when finished,
   // false when the flow continues (next step already saved), or
   // null when the input does not belong to the flow.
-  async handleAdminFlow(flow, trimmed, { routes, isOwner, send, flowKey }) {
+  async handleAdminFlow(flow, trimmed, { routes, send, flowKey }) {
     const isId = /^-?\d+$/.test(trimmed);
     if (flow.step === "await-tg-id" && isId) {
       await this.put(flowKey,
@@ -7967,20 +7721,6 @@ export class MtProtoState {
       const view = this.recipientsView(recipients);
       await send(`✅ گیرنده اضافه شد: ${esc(title || trimmed)} (${esc(trimmed)})\n\n${view.text}`,
         view.markup);
-      return true;
-    }
-    if (flow.step === "await-admin-id" && isId) {
-      // Legacy flow from before limited admins were merged into
-      // recipients: treat the id as a new recipient.
-      if (!isOwner) return true;
-      const recipients = await this.recipients();
-      if (trimmed !== this.adminId()
-          && !recipients.some((r) => String(r.id) === trimmed)) {
-        recipients.push({ id: trimmed, enabled: true, title: null });
-        await this.saveRecipients(recipients);
-      }
-      const view = this.recipientsView(recipients);
-      await send(`✅ گیرنده اضافه شد: ${esc(trimmed)}\n\n${view.text}`, view.markup);
       return true;
     }
     if (flow.step === "await-add-channel") {
@@ -8090,16 +7830,11 @@ export class MtProtoState {
     if (!fromAdmin) return; // owner only beyond this point
 
     if (msg && typeof msg.text === "string") {
-      // Multi-step flows (route/recipient/admin/template), keyed per
-      // admin so added admins do not collide with the owner.
+      // Multi-step flows (route/recipient/template), keyed per admin.
       const flowKey = `admin-flow:${fromId}`;
-      const flow = await this.get(flowKey, null)
-        || (isOwner ? await this.get("admin-flow", null) : null);
+      const flow = await this.get(flowKey, null);
       const trimmed = msg.text.trim();
-      const clearFlow = async () => {
-        await this.del(flowKey);
-        if (isOwner) await this.del("admin-flow");
-      };
+      const clearFlow = async () => { await this.del(flowKey); };
       if (flow && trimmed === "/cancel") {
         await clearFlow();
         const menu = this.mainMenu(settings, channels, routes);
@@ -8113,7 +7848,7 @@ export class MtProtoState {
         await clearFlow();
       } else if (flow) {
         const done = await this.handleAdminFlow(flow, trimmed, {
-          routes, isOwner, send, flowKey,
+          routes, send, flowKey,
         });
         if (done) { await clearFlow(); return; }
         if (done === false) return; // flow continues (next step saved)
@@ -8139,9 +7874,6 @@ export class MtProtoState {
         const view = this.routesView(routes);
         await send(view.text, view.markup);
       } else if (text === "/recipients") {
-        const view = this.recipientsView(await this.recipients());
-        await send(view.text, view.markup);
-      } else if (text === "/admins") {
         const view = this.recipientsView(await this.recipients());
         await send(view.text, view.markup);
       } else if (text === "/template") {
@@ -8261,6 +7993,13 @@ export class MtProtoState {
       } else if ((job.pendingExpiresAt || 0) <= Date.now()) {
         await this.deleteJob(job);
         toast = "مهلت ۴۸ ساعته این پست تمام شده است.";
+      } else if (isLegacyPackagingJob(job)) {
+        await this.deleteJob(job);
+        toast = "این پست قدیمی است و دیگر قابل دانلود نیست.";
+        view = {
+          text: `${esc(job.summaryText || "پست")}\n\n❌ پست قدیمی حذف شد.`,
+          markup: { inline_keyboard: [] },
+        };
       } else if (!this.claimOnce(
           `dlclick:${job.id}:${Math.floor(Date.now() / 10_000)}`)) {
         toast = "در حال دانلود است…";
@@ -8389,10 +8128,6 @@ export class MtProtoState {
       await this.saveRecipients(next);
       toast = "گیرنده حذف شد";
       view = this.recipientsView(next);
-    }
-    else if (parts[0] === "adm") {
-      // Legacy limited-admin buttons now open the recipients section.
-      view = this.recipientsView(await this.recipients());
     }
     else if (data === "zx") {
       view = this.compressExtView(settings);
@@ -8930,7 +8665,7 @@ export class MtProtoState {
     if (url.pathname === "/recovermsg" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
       return Response.json(await this.recoverMessages(
-        body.channelId, body.msgIds, { resumePartIdx: body.resumePartIdx }));
+        body.channelId, body.msgIds));
     }
     if (url.pathname === "/baleinfo" && request.method === "POST") {
       return Response.json({ ok: true, ...(await this.baleInfo()) });
