@@ -6522,6 +6522,16 @@ export class MtProtoState {
         error: job.error,
         channelId: String(job.channelId), msgIds: job.messages.map((m) => m.id),
       });
+      if (/Durable Object reset|code was updated/i.test(job.error)) {
+        // Our own deploy reset the DO mid-step (live post 1213:
+        // parts 1-2 delivered, reset during the next pair, then a
+        // 30s generic-error backoff looked like a long pause).
+        // Delivered parts are already recorded/persisted, so retry
+        // almost immediately without burning an attempt.
+        job.readyAt = Date.now() + 1_000;
+        await this.saveJob(job);
+        return;
+      }
       if (baleClass === "transient") {
         // Bale outage: the post stays in queue indefinitely, downloaded
         // chunks and part progress preserved, until Bale recovers.
@@ -8982,6 +8992,14 @@ export class MtProtoState {
       const map = await this.listKv({ prefix: "parked:" });
       return Response.json({ ok: true, parked: [...map.values()] });
     }
+    if (url.pathname === "/postlink" && request.method === "POST") {
+      // Hash-gated operational test of the manual post-link path
+      // (same handler the Bale/TG bot admin message uses).
+      const body = await request.json().catch(() => ({}));
+      const link = parseTelegramPostLink(String(body.url || ""));
+      if (!link) return Response.json({ ok: false, error: "bad link" });
+      return Response.json(await this.fetchPostByLink(link));
+    }
     if (url.pathname === "/routes" && request.method === "POST") {
       const routes = await this.groupRoutes();
       return Response.json({ ok: true, routes,
@@ -9121,7 +9139,7 @@ export default {
     }
     const diagHash = (await sha256Hex(env.MT_SESSION || "")).slice(0, 32);
     for (const name of ["baleinfo", "balewebhook", "refreshchannels",
-      "tgsetup", "tginfo", "routes", "parked"]) {
+      "tgsetup", "tginfo", "routes", "parked", "postlink"]) {
       if (url.pathname === `/${name}/${diagHash}` && request.method === "POST") {
         return stub.fetch(`https://mtproto-state/${name}`, {
           method: "POST", headers: { "content-type": "application/json" },
