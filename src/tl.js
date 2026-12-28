@@ -17,7 +17,6 @@ export class Reader {
     this.off = offset;
     this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   }
-  remaining() { return this.data.length - this.off; }
   u32() { const v = this.view.getUint32(this.off, true); this.off += 4; return v; }
   i32() { const v = this.view.getInt32(this.off, true); this.off += 4; return v; }
   i64() { const v = this.view.getBigInt64(this.off, true); this.off += 8; return v; }
@@ -158,13 +157,6 @@ export function encodeReadHistory(channelId, accessHash, maxId) {
 }
 export function parseBool(data) {
   return new Reader(data).bool();
-}
-export function encodeGetPeerDialogs(channels) {
-  const w = new Writer().uint(0xe470bcfd).uint(0x1cb5c415).int(channels.length);
-  for (const ch of channels) {
-    w.uint(0xe56dbf05).uint(0x27bcbbfc).long(ch.id).long(ch.accessHash);
-  }
-  return w.result();
 }
 export function encodeExportAuthorization(dcId) {
   return new Writer().uint(0xe5bfffcd).int(dcId).result();
@@ -814,20 +806,6 @@ export function parseDialog(r) {
   return { peerKind: peer.kind, peerId: peer.id, topMessage, pts };
 }
 
-export function parsePeerDialogs(data) {
-  const r = new Reader(data);
-  const ctor = r.u32();
-  if (ctor !== 0x3371c354) throw new Error(`unknown peerDialogs ${ctor.toString(16)}`);
-  const dialogs = [];
-  let n = r.vectorHeader();
-  for (let i = 0; i < n; i++) { const d = parseDialog(r); if (d) dialogs.push(d); }
-  const messages = [];
-  n = r.vectorHeader();
-  for (let i = 0; i < n; i++) { const m = parseMessage(r); if (m) messages.push(m); }
-  r.skipVector(); r.skipVector();
-  return { dialogs, messages };
-}
-
 // messages.getDialogs: refresh channel registry from Telegram dialogs.
 // offsetPeer: {kind:"empty"|"user"|"chat"|"channel", id, accessHash}
 export function encodeGetDialogs({ offsetDate = 0, offsetId = 0, offsetPeer = null, limit = 100 } = {}) {
@@ -1248,7 +1226,6 @@ export function encodeGetChannelHistory(channelId, accessHash, limit = 5, offset
 export function parseChannelHistory(data) {
   return parseMessagesResult(data).messages;
 }
-export const parseHistory = parseMessagesResult;
 
 // ---------- peers, join/import, history, send, upload ----------
 // Method constructors are not in tl-schema.js (it only carries object
@@ -1275,10 +1252,6 @@ function writeInputPeer(w, peer) {
   if (peer.kind === "user") return w.uint(0xdde8a54c).long(id).long(accessHash);
   throw new Error(`unknown peer kind ${peer && peer.kind}`);
 }
-export function encodeInputPeer(peer) {
-  return writeInputPeer(new Writer(), peer).result();
-}
-
 // channels.joinChannel#416cb50c flags:# for_news:flags.0?true
 //   channel:InputChannel = messages.ChatInviteJoinResult
 // (layer 237: flags word present, result is ChatInviteJoinResult,
@@ -1353,7 +1326,7 @@ export function encodeGetMessages(ids) {
 // encodeGetHistory(peer, limit, offsetId) or
 // encodeGetHistory({peer, limit, offsetId, offsetDate, addOffset,
 //   maxId, minId, hash}). peer follows writeInputPeer ("self" =
-// Saved Messages). Parse with parseMessagesResult / parseHistory.
+// Saved Messages). Parse with parseMessagesResult.
 export function encodeGetHistory(peer, limit = 20, offsetId = 0) {
   let opts = { peer, limit, offsetId };
   if (peer && typeof peer === "object" && "peer" in peer) opts = peer;
@@ -1501,7 +1474,6 @@ export function buildInputMediaUploadedDocument(opts = {}) {
   for (const a of attributes) w.raw(toBytes(a));
   return w.result();
 }
-export const encodeInputMediaUploadedDocument = buildInputMediaUploadedDocument;
 
 // inputMediaUploadedPhoto#7d8375da flags:# spoiler:flags.2?true
 //   live_photo:flags.3?true file:InputFile stickers:flags.0?...
@@ -1514,7 +1486,6 @@ export function buildInputMediaUploadedPhoto(opts = {}) {
   return new Writer().uint(0x7d8375da).int(flags)
     .raw(inputFileBytes(o.file)).result();
 }
-export const encodeInputMediaUploadedPhoto = buildInputMediaUploadedPhoto;
 
 // ---------- generic Updates parsing ----------
 // Covers every Updates constructor (layer 237) plus the
@@ -1674,4 +1645,3 @@ export function parseUpdates(data) {
       return acc; // unknown top-level constructor: report, don't crash
   }
 }
-export const parseSentUpdates = parseUpdates;

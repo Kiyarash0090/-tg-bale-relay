@@ -1,5 +1,5 @@
 // Two-way group relay helpers (Bale group <-> Telegram group), ported
-// from the original Bot-API relay (src/index.js) and adapted to the new
+// from the original Bot-API relay and adapted to the new
 // Worker: routes live in DO storage, relay jobs ride the existing
 // persistent queue, settings are managed from the Bale bot, and the
 // Telegram side is a separate BOT (never the MTProto user session).

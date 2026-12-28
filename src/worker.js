@@ -18,7 +18,7 @@ import {
   b64, unb64, encodeGetState, encodeGetDifference, encodeGetChannelDifference,
   encodeExportAuthorization, encodeImportAuthorization, encodeGetFile,
   encodeGetChannelMessages, encodeGetChannelHistory, parseChannelHistory,
-  encodeGetPeerDialogs, parsePeerDialogs, encodeReadHistory, parseBool,
+  encodeReadHistory, parseBool,
   encodeGetDialogs, parseDialogsPage, parseDialogsHeads,
   parseDifference, parseChannelDifference,
   parseGetState, parseExportedAuthorization, parseUploadFile, parseChannelMessages,
@@ -35,7 +35,7 @@ import { createAuthKey } from "./authkey.js";
 import {
   pairRoute, findRouteByTg, findRouteByBale, routeLabel, isBotAuthored,
   commandOf, isGroupChat, composeRelayBody, pickBotMedia, classifyTgError,
-  isTooBigForBotApi, TG_BOT_FILE_LIMIT, BALE_UPLOAD_SAFE_BYTES, RELAY_ALBUM_DELAY_MS,
+  isTooBigForBotApi, BALE_UPLOAD_SAFE_BYTES, RELAY_ALBUM_DELAY_MS,
   pickBotSpecial, specialPayload, specialFallbackText,
   parseTelegramPostLink, renderTemplate, idReplyText, relaySendAttempts,
   DEFAULT_HEADER_TEMPLATE, DEFAULT_FORWARD_TEMPLATE,
@@ -167,7 +167,6 @@ export function buildLimits({ writes = 0, metrics = {}, storedBytes = null,
 let pendingLogEvents = 0;
 let appLogsEnabled = true; // Bale panel toggle; default on
 export function setAppLogsEnabled(on) { appLogsEnabled = on !== false; }
-export function appLogsOn() { return appLogsEnabled; }
 for (const level of ["log", "error", "warn"]) {
   const orig = console[level].bind(console);
   console[level] = (...args) => {
@@ -188,7 +187,6 @@ const ZIP_PASSWORD_CAPTION = `🔐 رمز زیپ: ${ZIP_PASSWORD}`;
 const PAGE = 8;
 const MONITOR_FAST_MS = 10_000; // near-realtime: monitoring on + >=1 locked
 const MONITOR_SLOW_MS = 55_000; // quota-saving fallback otherwise
-const MONITOR_MS = MONITOR_SLOW_MS;
 const CAP_CHOICES = [20, 50, 100, 200, 500];
 const DEFAULT_CAP_MB = 100;
 const BALE_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000];
@@ -229,7 +227,6 @@ const CACHED_KV_KEYS = new Set(["pending-channel-diff",
 export function balePollIntervalMs(now, fastUntil, gapMs) {
   return now < (fastUntil || 0) ? (gapMs || 2_000) : BALE_POLL_SLOW_MS;
 }
-const STREAM_PART = PART; // 15MiB download->upload streaming part
 const PART_UPLOAD_STAGGER_MS = 2_500; // 2nd parallel part starts later
 const DELETE_PARALLEL = 5; // concurrent deleteMessage calls
 // Run fn over items with a concurrency cap; failures are isolated
@@ -269,20 +266,6 @@ export async function runStaggeredPair(firstFn, secondFn,
   return [a, b];
 }
 const ALBUM_MEMORY_CAP = BALE_UPLOAD_SAFE_BYTES; // never hold >19MB album in RAM
-// upload.getFile requires offset and limit divisible by 1024 (and in
-// precise mode limit must divide offset). Arbitrary byte ranges
-// (zip segment boundaries) align DOWN to 1024 and discard the prefix.
-export function alignedGetFileSpecs(start, end) {
-  const specs = [];
-  let offset = Math.floor(start / 1024) * 1024;
-  while (offset < end) {
-    let limit = CHUNK;
-    while (limit > 1024 && offset % limit !== 0) limit /= 2;
-    specs.push({ offset, limit });
-    offset += limit;
-  }
-  return specs;
-}
 export function concatBytes(parts) {
   if (!parts.length) return new Uint8Array(0);
   if (parts.length === 1) return parts[0]; // no copy for single segment
@@ -462,39 +445,6 @@ export function normalizeFanoutRecipients(job) {
     };
   });
   return job.fanoutRecipients;
-}
-// Bale has NO copyMessages handler (live: "handler not found"), so
-// copying an owner's album message-by-message delivers separate
-// photos to recipients. Albums therefore fan out as a real
-// sendMediaGroup built from the file_ids in the owner's delivered
-// album messages. Returns null unless EVERY item has a file_id.
-export function albumMediaFromResult(result, files) {
-  const items = Array.isArray(result) ? result
-    : (result && Array.isArray(result.messages) ? result.messages : null);
-  if (!items || items.length !== (files || []).length) return null;
-  const media = [];
-  for (let i = 0; i < files.length; i++) {
-    const type = files[i].kind === "photo" ? "photo" : "video";
-    const it = items[i] || {};
-    // Bale's sendMediaGroup result shape differs from Telegram's:
-    // photo may be a single object (not size array), the media may
-    // sit under animation/document, and the id may be fileId.
-    // Accept every variant; live post c/3909010233/170 extracted
-    // null with the strict Telegram shape and recipients got
-    // separate copyMessage singles.
-    const candidates = type === "photo"
-      ? [Array.isArray(it.photo) ? it.photo[it.photo.length - 1] : it.photo,
-        it.video, it.animation, it.document]
-      : [it.video, it.animation, it.document,
-        Array.isArray(it.photo) ? it.photo[it.photo.length - 1] : it.photo];
-    let fileId = null;
-    for (const m of candidates) {
-      if (m && (m.file_id || m.fileId)) { fileId = m.file_id || m.fileId; break; }
-    }
-    if (!fileId) return null;
-    media.push({ type, fileId });
-  }
-  return media.length > 1 ? media : null;
 }
 export function albumResultShape(result) {
   const items = Array.isArray(result) ? result
@@ -3500,11 +3450,6 @@ export class MtProtoState {
   markSeen(channelId, msgId) {
     this.sqlExec("INSERT OR IGNORE INTO seen (k, ts) VALUES (?, ?)",
       `${channelId}:${msgId}`, Date.now());
-  }
-  seenCheck(channelId, msgId) {
-    if (this.isSeen(channelId, msgId)) return true;
-    this.markSeen(channelId, msgId);
-    return false;
   }
   // Atomic claim: insert-or-ignore in DO SQLite, decided by
   // rowsWritten, with no await between check and insert. Webhook and
@@ -9079,7 +9024,6 @@ export class MtProtoState {
   async fetchInner(request) {
     const url = new URL(request.url);
     if (url.pathname === "/status") return Response.json(await this.status());
-    if (url.pathname === "/tick") { await this.tick(); return Response.json({ ok: true }); }
     if (url.pathname === "/cron") return Response.json(await this.cronTick());
     if (url.pathname === "/bale" && request.method === "POST") {
       this.lastBaleWebhookAt = Date.now();

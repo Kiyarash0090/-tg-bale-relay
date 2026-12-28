@@ -56,7 +56,7 @@
 | Durable Object | یک کلاس SQLite با نام `MtProtoState` و بایندینگ `MT_STATE` |
 | Cron Trigger | هر ۱ دقیقه: `* * * * *` (شبکه ایمنی؛ کار اصلی با Alarm انجام می‌شود) |
 | Secretها | `MT_SESSION`، `TG_API_ID`، `BALE_BOT_TOKEN`، `BALE_ADMIN_ID`، `TG_BOT_TOKEN` |
-| متغیرها | `MTPROTO_ENABLED` و `TG_ADMIN_IDS` |
+| متغیرها | `TG_ADMIN_IDS` |
 
 ### چرا پلن رایگان جواب می‌دهد؟
 
@@ -200,7 +200,6 @@ npm install
 
 ```toml
 [vars]
-MTPROTO_ENABLED = "true"
 TG_ADMIN_IDS = "<شناسه-عددی-تلگرام-شما>"
 ```
 
@@ -525,7 +524,6 @@ tg-bale-relay/
 ├─ README.md                  همین فایل
 ├─ REGRESSION-CHECKLIST.md    چک‌لیست تست دستی رفتار برنامه
 ├─ wrangler.mtproto.toml      پیکربندی Worker فعلی (MTProto + ربات‌ها)
-├─ wrangler.toml              پیکربندی نسخه قدیمی Bot API؛ برای این نسخه لازم نیست
 ├─ package.json
 ├─ login-tool/
 │  ├─ login.mjs               ابزار لاگین محلی و ساخت سشن
@@ -540,8 +538,7 @@ tg-bale-relay/
    ├─ tl-schema.js            طرحواره فشرده ساختارها
    ├─ authkey.js              ساخت کلید و انتقال مجوز بین دیتاسنترها
    ├─ relay.js                تبدیل پیام رله گروهی و قالب‌ها
-   ├─ features.js             لینک مستقیم، افزودن کانال، خلاصه پست
-   └─ index.js                نسخه قدیمی Bot API؛ در دیپلوی فعلی استفاده نمی‌شود
+   └─ features.js             لینک مستقیم، افزودن کانال، خلاصه پست
 ```
 
 ---

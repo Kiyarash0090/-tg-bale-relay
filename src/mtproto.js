@@ -721,11 +721,3 @@ export class MtUnencryptedConnection {
   close() { this.transport.close(); }
 }
 
-export async function invokeUnencrypted(dcId, body, timeoutMs = 15000) {
-  const conn = await MtUnencryptedConnection.open(dcId, timeoutMs);
-  try {
-    return await conn.call(body, timeoutMs);
-  } finally {
-    conn.close();
-  }
-}
