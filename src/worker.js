@@ -664,6 +664,7 @@ export class MtProtoState {
     this.deliveryLogMem = new Map(); // jobId -> aggregated delivery log
     this.jobsMem = null; this.jobsLoadPromise = null;
     this.kvMem = new Map(); // pending-diff/history + bale-down-until
+    this.kvLoad = new Map(); this.kvGen = new Map();
     this.monitorConn = null; this.monitorConnAt = 0;
     this.awakeActive = 0; this.socketOpen = 0; this.awakeSince = 0; // union wall-time tracker
     this.lastBaleWebhookAt = 0; this.balePollFastUntil = 0;
@@ -1082,7 +1083,10 @@ export class MtProtoState {
   }
   async put(key, value) {
     this.bumpWrites(1);
-    if (CACHED_KV_KEYS.has(key)) this.kvMem.set(key, structuredClone(value));
+    if (CACHED_KV_KEYS.has(key)) {
+      this.kvGen.set(key, (this.kvGen.get(key) || 0) + 1);
+      this.kvMem.set(key, structuredClone(value));
+    }
     if (key.startsWith("relay-album:") && this.relayAlbumMem) {
       this.relayAlbumMem.set(key, structuredClone(value));
     }
@@ -1090,6 +1094,7 @@ export class MtProtoState {
   }
   async del(key) {
     this.bumpWrites(1);
+    this.kvGen.set(key, (this.kvGen.get(key) || 0) + 1);
     this.kvMem.delete(key);
     if (key.startsWith("relay-album:") && this.relayAlbumMem) {
       this.relayAlbumMem.delete(key);
@@ -1099,12 +1104,25 @@ export class MtProtoState {
   // Hot-path KV reads served from memory after first load; put/del
   // keep the cache coherent, restart reloads from storage.
   async cachedKv(key, fallback) {
-    const clone = (v) => (v === null || typeof v !== "object"
-      || (Array.isArray(v) && !v.length)) ? v : structuredClone(v);
+    const clone = (v) => (v === null || typeof v !== "object")
+      ? v : structuredClone(v);
     if (this.kvMem.has(key)) return clone(this.kvMem.get(key));
-    const v = await this.get(key, fallback);
-    this.kvMem.set(key, clone(v));
-    return clone(v);
+    if (!this.kvLoad.has(key)) {
+      const gen = this.kvGen.get(key) || 0;
+      this.kvLoad.set(key, (async () => {
+        try {
+          const v = await this.get(key, fallback);
+          // A put/del that raced the first load wins: never let the
+          // stale loaded value overwrite newer cached state (this
+          // could resurrect an empty recipients/routes list).
+          if ((this.kvGen.get(key) || 0) === gen && !this.kvMem.has(key)) {
+            this.kvMem.set(key, clone(v));
+          }
+          return this.kvMem.has(key) ? this.kvMem.get(key) : v;
+        } finally { this.kvLoad.delete(key); }
+      })());
+    }
+    return clone(await this.kvLoad.get(key));
   }
   async readPending() {
     if (!this.readPendingMem) {
@@ -9005,6 +9023,35 @@ export class MtProtoState {
       return Response.json({ ok: true, routes,
         tgBotConfigured: this.tgBotConfigured() });
     }
+    if (url.pathname === "/restoreroutes" && request.method === "POST") {
+      // Operational recovery: if routes/recipients were lost, rebuild
+      // the route from surviving relay reply-links and re-add a
+      // recipient id supplied by the operator. No posts are resent.
+      const body = await request.json().catch(() => ({}));
+      let routes = await this.groupRoutes();
+      const links = await this.relayLinks();
+      const pairs = new Map();
+      for (const k of Object.keys(links)) {
+        const m = /^tg2bale:(-?\d+):\d+:(-?\d+)$/.exec(k);
+        if (m) pairs.set(`${m[1]}:${m[2]}`, { tg: m[1], bale: m[2] });
+      }
+      if (!routes.length && pairs.size) {
+        routes = [...pairs.values()].map((p, i) => ({
+          id: `r${Date.now().toString(36)}${i}`,
+          tg: p.tg, bale: p.bale, enabled: true,
+          tgTitle: null, baleTitle: null,
+        }));
+        await this.saveGroupRoutes(routes);
+      }
+      let recipients = await this.recipients();
+      const rid = String(body.recipientId || "").trim();
+      if (rid && !recipients.some((r) => String(r.id) === rid)) {
+        recipients = [...recipients, { id: rid, enabled: true, title: null }];
+        await this.saveRecipients(recipients);
+      }
+      return Response.json({ ok: true, routes, recipients,
+        relayPairs: [...pairs.values()] });
+    }
     if (url.pathname === "/import-state" && request.method === "POST") {
       // One-time database transfer from another account's DO export.
       // Outer route is hash-gated by MT_SESSION; refuses to overwrite
@@ -9139,7 +9186,8 @@ export default {
     }
     const diagHash = (await sha256Hex(env.MT_SESSION || "")).slice(0, 32);
     for (const name of ["baleinfo", "balewebhook", "refreshchannels",
-      "tgsetup", "tginfo", "routes", "parked", "postlink"]) {
+      "tgsetup", "tginfo", "routes", "parked", "postlink",
+      "restoreroutes"]) {
       if (url.pathname === `/${name}/${diagHash}` && request.method === "POST") {
         return stub.fetch(`https://mtproto-state/${name}`, {
           method: "POST", headers: { "content-type": "application/json" },
