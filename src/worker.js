@@ -5671,19 +5671,23 @@ export class MtProtoState {
   // when the job finished, false to keep uploading, null if the
   // current part still needs uploading.
   async normalizePartDone(job) {
-    if (!job.partDone || !job.partDone.length) return null;
+    if ((!job.partDone || !job.partDone.length) && !job.partSentIds) {
+      return null;
+    }
     let advanced = false;
     for (;;) {
       const key = this.partKey(job.fileIdx || 0, job.partIdx || 0);
-      const at = job.partDone.indexOf(key);
-      if (at < 0) break;
-      job.partDone.splice(at, 1);
+      const at = (job.partDone || []).indexOf(key);
+      // A part recorded in partSentIds was confirmed by Bale and
+      // persisted immediately; never resend it after a reset.
+      if (at < 0 && !(job.partSentIds && job.partSentIds[key])) break;
+      if (at >= 0) job.partDone.splice(at, 1);
       advanced = true;
       if (job.mode === "zip") {
         const partCount = this.zipPartCount(job);
         job.partIdx++;
         if (job.partIdx >= partCount) {
-          if (!job.partDone.length) delete job.partDone;
+          if (!job.partDone || !job.partDone.length) delete job.partDone;
           return this.completeJob(job);
         }
       } else {
@@ -5695,13 +5699,13 @@ export class MtProtoState {
           job.partIdx = 0;
           job.fileIdx = (job.fileIdx || 0) + 1;
           if ((job.fileIdx || 0) >= (job.files || []).length) {
-            if (!job.partDone.length) delete job.partDone;
+            if (!job.partDone || !job.partDone.length) delete job.partDone;
             return this.finishUpload(job);
           }
         }
       }
     }
-    if (!job.partDone.length) delete job.partDone;
+    if (!job.partDone || !job.partDone.length) delete job.partDone;
     if (advanced) { await this.saveJob(job, true); return false; }
     return null;
   }
@@ -5854,8 +5858,11 @@ export class MtProtoState {
     if (kind === "zip" && job.spannedZip && idx + 1 >= partCount - 1) {
       return null;
     }
-    if ((job.partDone || []).includes(this.partKey(fileIdx, idx + 1))) {
-      return null; // second already delivered; single path + normalize
+    if ((job.partDone || []).includes(this.partKey(fileIdx, idx + 1))
+        || (job.partSentIds
+          && (job.partSentIds[this.partKey(fileIdx, idx)]
+            || job.partSentIds[this.partKey(fileIdx, idx + 1)]))) {
+      return null; // a part already delivered; single path + normalize
     }
     const hadZipBase = !!job.zipBase;
     const file0 = (job.files || [])[fileIdx];
@@ -5869,10 +5876,33 @@ export class MtProtoState {
     }
     let d2 = null;
     if (!job.partSentCursor) job.partSentCursor = d1.key;
+    // Record + persist EACH part the moment Bale confirms it, not
+    // after both pair uploads settle. Live bug (post 1213): a code
+    // update reset the DO mid-pair; Bale had accepted parts 1-2 but
+    // neither was recorded yet, so the retry resent both. Serialized
+    // through one chain so concurrent saves cannot overwrite a newer
+    // snapshot with an older one.
+    let recordChain = Promise.resolve();
+    const recordNow = (desc, result) => {
+      recordChain = recordChain.then(async () => {
+        if (desc.recorded) return;
+        desc.recorded = true;
+        const label = kind === "zip"
+          ? `sendDocument(zip-fb${fb})` : "sendDocument";
+        await this.recordPartDelivery(job, desc.key, desc.nextKey,
+          label, result);
+        await this.saveJob(job, true);
+      });
+      return recordChain;
+    };
     const settled = await runStaggeredPair(
-      async () => this.bale("sendDocument", null,
-        kind === "zip" ? this.zipPartForm(job, d1)
-          : this.directPartForm(job, d1)),
+      async () => {
+        const result = await this.bale("sendDocument", null,
+          kind === "zip" ? this.zipPartForm(job, d1)
+            : this.directPartForm(job, d1));
+        await recordNow(d1, result);
+        return result;
+      },
       async (waitStagger) => {
         // Download/materialize part N+1 during part N's upload and
         // the stagger, then start its upload a bit later.
@@ -5881,9 +5911,11 @@ export class MtProtoState {
           : await this.prepareDirectPartDesc(job, fileIdx, idx + 1);
         await waitStagger();
         this.startPartPrefetch(job, d2);
-        return this.bale("sendDocument", null,
+        const result = await this.bale("sendDocument", null,
           kind === "zip" ? this.zipPartForm(job, d2)
             : this.directPartForm(job, d2));
+        await recordNow(d2, result);
+        return result;
       });
     const descs = [d1, d2];
     let permission = false;
@@ -5894,10 +5926,7 @@ export class MtProtoState {
       const desc = descs[i];
       if (s.status === "fulfilled") {
         anySuccess = true;
-        const label = kind === "zip"
-          ? `sendDocument(zip-fb${fb})` : "sendDocument";
-        await this.recordPartDelivery(job, desc.key, desc.nextKey,
-          label, s.value);
+        if (desc && !desc.recorded) await recordNow(desc, s.value);
       } else {
         console.error("bale parallel part failed", kind, desc && desc.idx,
           String((s.reason && s.reason.message) || s.reason).slice(0, 160));
