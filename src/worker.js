@@ -169,6 +169,51 @@ for (const level of ["log", "error", "warn"]) {
   };
 }
 const PART = 15 * 1024 * 1024; // Bale upload part size
+// Owner-approval summaries (multipart ask / summary+button / direct
+// link) live for 24h from creation. Unapproved posts are deleted
+// with their summary message; they never download or send.
+export const PENDING_APPROVAL_TTL_MS = 24 * 3600_000;
+const LEGACY_PENDING_TTL_MS = 48 * 3600_000;
+const QUOTA_PENDING_TTL_MS = 72 * 3600_000;
+export function pendingApprovalCreatedAt(job) {
+  if (!job) return null;
+  if (Number.isFinite(job.pendingCreatedAt) && job.pendingCreatedAt > 0) {
+    return job.pendingCreatedAt;
+  }
+  // Existing records predate pendingCreatedAt: their expiry was
+  // stamped 48h after creation (72h for quota-pending), so creation
+  // is recoverable exactly enough to apply the new 24h rule.
+  if (Number.isFinite(job.pendingExpiresAt) && job.pendingExpiresAt > 0) {
+    return job.pendingExpiresAt
+      - (job.quotaPending ? QUOTA_PENDING_TTL_MS : LEGACY_PENDING_TTL_MS);
+  }
+  return null;
+}
+export function isPendingApprovalJob(job) {
+  if (!job || job.stage !== "pending" || job.pendingClicked) return false;
+  if (typeof job.pendingApproval === "boolean") return job.pendingApproval;
+  // Legacy quota-pending records do not say whether a summary/button
+  // approval was required; only multipart/direct-link ones certainly
+  // were. Pure quota deferrals keep their auto-resume behavior.
+  return !job.quotaPending || !!job.multipartAsk || !!job.directLink;
+}
+export function pendingApprovalExpiresAt(job) {
+  if (!isPendingApprovalJob(job)) return null;
+  const createdAt = pendingApprovalCreatedAt(job);
+  return createdAt === null ? null : createdAt + PENDING_APPROVAL_TTL_MS;
+}
+export function isPendingApprovalExpired(job, now = Date.now()) {
+  const expiresAt = pendingApprovalExpiresAt(job);
+  return expiresAt !== null && now >= expiresAt;
+}
+export function stampPending(job, now = Date.now(), approval = true) {
+  job.pendingApproval = !!approval;
+  job.pendingCreatedAt = now;
+  job.pendingExpiresAt = now
+    + (approval ? PENDING_APPROVAL_TTL_MS : QUOTA_PENDING_TTL_MS);
+  job.readyAt = job.pendingExpiresAt;
+  return job;
+}
 // EVERY zip this program sends is password-protected (traditional
 // ZipCrypto, ZArchiver/RAR/7-Zip compatible); the password rides in
 // every part caption. docFallback level 8 = password zip (the first
@@ -1067,21 +1112,29 @@ export class MtProtoState {
     // Resume anything rescue deferred (button-pending and queued).
     for (const job of await this.listJobs()) {
       if (job.quotaDeferred || job.quotaPending || job.kind === "fanout") {
+        if (await this.expirePendingApproval(job)) continue;
         job.quotaDeferred = false;
         if (job.stage === "pending" && job.quotaPending) {
           job.quotaPending = false;
-          if (job.multipartAsk && !job.pendingClicked) {
-            // Still needs the owner's دانلود و ارسال tap; keep the
-            // summary pending another 48h instead of auto-sending.
-            job.pendingExpiresAt = Date.now() + 48 * 3600_000;
+          if (isPendingApprovalJob(job)) {
+            // Still needs the owner's دانلود و ارسال tap. Keep the
+            // ORIGINAL 24h deadline from summary creation; quota
+            // rescue ending does not grant another day.
+            job.pendingApproval = true;
+            job.pendingCreatedAt = pendingApprovalCreatedAt(job);
+            job.pendingExpiresAt = pendingApprovalExpiresAt(job);
             job.readyAt = job.pendingExpiresAt;
           } else {
             job.pendingClicked = true;
             job.stage = "prepare";
+            delete job.pendingApproval;
+            delete job.pendingCreatedAt;
             delete job.pendingExpiresAt;
+            job.readyAt = Date.now();
           }
+        } else {
+          job.readyAt = Date.now();
         }
-        job.readyAt = Date.now();
         await this.saveJob(job, true);
       }
     }
@@ -3418,6 +3471,48 @@ export class MtProtoState {
     await this.del(`job:${job.id}`);
     if (job.albumKey) await this.del(job.albumKey);
   }
+  // Normalize a legacy approval record onto the 24h rule, based on
+  // its inferred creation time. Returns true when it was expired and
+  // deleted. Approved jobs (pendingClicked / no longer pending) and
+  // pure quota deferrals are untouched.
+  async expirePendingApproval(job, now = Date.now()) {
+    if (!isPendingApprovalJob(job)) return false;
+    const createdAt = pendingApprovalCreatedAt(job);
+    const expiresAt = pendingApprovalExpiresAt(job);
+    if (createdAt === null || expiresAt === null) return false;
+    if (now < expiresAt) {
+      if (job.pendingApproval !== true
+          || job.pendingCreatedAt !== createdAt
+          || job.pendingExpiresAt !== expiresAt
+          || job.readyAt !== expiresAt) {
+        job.pendingApproval = true;
+        job.pendingCreatedAt = createdAt;
+        job.pendingExpiresAt = expiresAt;
+        job.readyAt = expiresAt;
+        await this.saveJob(job, true);
+      }
+      return false;
+    }
+    // Delete the summary first (best effort): if the DO dies between
+    // the two, the job record remains and expiry retries instead of
+    // leaving an orphan summary with live-looking buttons.
+    if (job.summaryMsgId) {
+      await this.bale("deleteMessage", {
+        chat_id: this.adminId(), message_id: job.summaryMsgId,
+      }).catch((err) => console.error("pending summary delete failed",
+        job.id, String((err && err.message) || err).slice(0, 120)));
+    }
+    // Tombstone like an explicit cancel, so monitoring/sweep never
+    // re-forwards the same post and recreates the summary.
+    for (const m of job.messages || []) {
+      if (/^\d+$/.test(String(job.channelId))) {
+        this.markSeen(job.channelId, m.id);
+      }
+    }
+    console.log("pending approval expired", job.id, job.title);
+    await this.deleteJob(job);
+    return true;
+  }
 
   sqlOne(query, ...args) {
     // DO SQL cursor one() throws when there are no rows; a missing row is
@@ -4430,14 +4525,13 @@ export class MtProtoState {
         job.captionFollowUp = job.caption;
         job.captionFollowUpSent = false;
       }
-      // Direct links always summary+button first.
+      // Direct links always summary+button first (24h to approve).
       job.stage = "pending";
-      job.pendingExpiresAt = Date.now() + 48 * 3600_000;
-      job.readyAt = job.pendingExpiresAt;
+      stampPending(job, Date.now(), true);
       job.fileIdx = 0; job.partIdx = 0; job.textIdx = 0;
       await this.saveJob(job);
       await this.sendPendingSummary(job);
-      await this.saveJob(job);
+      await this.saveJob(job, true);
       return;
     }
     const channels = await this.channels();
@@ -4556,8 +4650,11 @@ export class MtProtoState {
         && !quotaAllowsJob({ ...job, totalSize: job.totalSize }, rescueLevel)) {
       job.stage = "pending";
       job.quotaPending = true;
-      job.pendingExpiresAt = Date.now() + 72 * 3600_000;
-      job.readyAt = job.pendingExpiresAt;
+      // Multipart/summary-button posts still need owner approval and
+      // expire 24h after the summary; a pure quota deferral (no
+      // approval needed) keeps the 72h auto-resume record.
+      stampPending(job, Date.now(),
+        !!(job.multipartAsk || job.directLink || settings.deferMedia));
       job.fileIdx = 0; job.partIdx = 0; job.textIdx = 0;
       await this.saveJob(job);
       await this.sendPendingSummary(job);
@@ -4566,18 +4663,17 @@ export class MtProtoState {
     }
     // ارسال با دکمه: media posts (and always direct links) first get
     // a summary + download button; the file downloads only on click.
-    // Pending records live 48h in DO (job stage "pending").
+    // Unapproved records + summaries auto-delete after 24h.
     if (files.length && !job.pendingClicked
         && (job.directLink || settings.deferMedia || job.multipartAsk)) {
       job.stage = "pending";
-      job.pendingExpiresAt = Date.now() + 48 * 3600_000;
-      job.readyAt = job.pendingExpiresAt;
+      stampPending(job, Date.now(), true);
       job.fileIdx = 0;
       job.partIdx = 0;
       job.textIdx = 0;
       await this.saveJob(job);
       await this.sendPendingSummary(job);
-      await this.saveJob(job);
+      await this.saveJob(job, true);
       return;
     }
     if (files.length && (job.mode === "direct" || job.mode === "sticker")
@@ -7380,6 +7476,7 @@ export class MtProtoState {
     };
     return jobs
       .filter((j) => j.kind !== "group-relay")
+      .filter((j) => j.stage !== "pending")
       .filter((j) => !this.processingJobs.has(j.id))
       .filter((j) => (j.readyAt || 0) <= now)
       .filter((j) => !(baleDown && (j.stage === "upload" || j.stage === "stream"
@@ -7444,12 +7541,11 @@ export class MtProtoState {
       // Per-channel order: an upload may not overtake an earlier
       // unfinished job from the same channel. Other channels' small
       // jobs may still pass a large download.
+      // 24h approval expiry (also normalizes legacy 48h records
+      // from their inferred creation time; deletes only if already
+      // past 24h). Summary message + job record go, nothing sends.
       for (const j of jobs) {
-        if (j.stage === "pending" && !j.quotaPending
-            && (j.pendingExpiresAt || 0) <= now) {
-          console.log("pending post expired", j.id, j.title);
-          await this.deleteJob(j);
-        }
+        await this.expirePendingApproval(j, now);
       }
       // Unblock a job queued behind the old false-outage backoff for
       // an unsupported Bale method (e.g. sendPoll "Not Implemented"):
@@ -8321,9 +8417,9 @@ export class MtProtoState {
       const job = await this.get(`job:${parts[1]}`, null);
       if (!job || job.stage !== "pending") {
         toast = "این پست دیگر در انتظار دانلود نیست (شاید منقضی شده).";
-      } else if ((job.pendingExpiresAt || 0) <= Date.now()) {
-        await this.deleteJob(job);
-        toast = "مهلت ۴۸ ساعته این پست تمام شده است.";
+      } else if (isPendingApprovalExpired(job)) {
+        await this.expirePendingApproval(job);
+        toast = "مهلت ۲۴ ساعته تأیید این پست تمام شده و حذف شد.";
       } else if (isLegacyPackagingJob(job)) {
         await this.deleteJob(job);
         toast = "این پست قدیمی است و دیگر قابل دانلود نیست.";
@@ -8337,6 +8433,9 @@ export class MtProtoState {
       } else {
         job.pendingClicked = true;
         job.quotaPending = false;
+        delete job.pendingApproval;
+        delete job.pendingCreatedAt;
+        delete job.pendingExpiresAt;
         if (job.mode === "zip" && job.files
             && job.files.every((f) => f.location || f.cached
               || (job.directLink && f.size))) job.zipStream = true;
@@ -8685,7 +8784,7 @@ export class MtProtoState {
         body:
           "🔘 <b>ارسال با دکمه:</b> اول خلاصه پست رسانه‌ای می‌آید؛ فایل فقط با دکمه «⬇️ دانلود و ارسال» دانلود می‌شود.\n" +
           "📦 فایل چندبخشی (بزرگ‌تر از ۱۵MB) همیشه اول خلاصه و دکمه تأیید/لغو می‌آید و بدون تأیید تو دانلود نمی‌شود.\n" +
-          "پست معلق تا ۴۸ ساعت نگه داشته می‌شود.\n\n" +
+          "اگر تا ۲۴ ساعت تأیید نکنی، خلاصه و پست معلق خودکار حذف می‌شوند و دانلود/ارسال نمی‌شود.\n\n" +
           "🔗 <b>لینک پست تلگرام:</b> لینک t.me را همین‌جا بفرست تا همان پست با آلبوم کامل به بله بیاید.\n\n" +
           "⬇️ <b>لینک مستقیم فایل:</b> لینک http/https فایل را بفرست؛ خلاصه و دکمه دانلود می‌آید.\n" +
           "سقف دانلود مستقیم: 500MB.\n\n" +
