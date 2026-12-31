@@ -325,6 +325,10 @@ export function specialPayload(special, destIsBale) {
   };
   switch (special.kind) {
     case "poll": {
+      // Bale has no sendPoll yet (live: "Not Implemented (Coming
+      // soon...)"), so a Bale-bound poll goes straight to the
+      // readable text fallback instead of a doomed native attempt.
+      if (destIsBale) return null;
       const options = (Array.isArray(special.options) ? special.options : [])
         .map((o) => strOrNull(o && typeof o === "object" ? o.text : o))
         .filter(Boolean);
@@ -653,6 +657,11 @@ export function classifyTgError(err) {
   if (!err || !err.tgMethod) return null;
   const status = err.tgStatus;
   const desc = String(err.message || "").toLowerCase();
+  // Unsupported method is permanent, never an outage (mirrors Bale).
+  if (status === 501
+      || /not implemented|coming soon|handler not found|method not (found|supported)|unsupported method|unknown method/.test(desc)) {
+    return "permanent";
+  }
   if (status === 429 || status === 408 || (status >= 500 && status <= 599)) return "transient";
   if (/too many requests|retry after|timeout|timed out|temporarily|bad gateway|gateway timeout|internal server error|no message_id/.test(desc)) return "transient";
   if (status >= 400 && status < 500) return "permanent";

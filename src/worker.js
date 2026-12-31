@@ -610,6 +610,15 @@ export function classifyBaleError(err) {
   const status = err && err.baleStatus;
   const desc = String((err && err.message) || err || "").toLowerCase();
   if (err && err.baleMethod) {
+    // Unsupported method (live 2026-12-31: Bale sendPoll answered
+    // "Not Implemented (Coming soon...)"): retrying can never heal
+    // it, so it must NOT be treated as a Bale outage (that blocked
+    // the whole queue behind a false "Bale unavailable" warning).
+    // Permanent lets special-message paths fall back to text at once.
+    if (status === 501
+        || /not implemented|coming soon|handler not found|method not (found|supported)|unsupported method|unknown method/.test(desc)) {
+      return "permanent";
+    }
     if (status === 429 || status === 408 || (status >= 500 && status <= 599)) return "transient";
     if (/too many requests|retry after|timeout|timed out|temporarily|service unavailable|bad gateway|gateway timeout|internal server error|no message_id/.test(desc)) return "transient";
     if (status >= 400 && status < 500) return "permanent";
@@ -7427,12 +7436,11 @@ export class MtProtoState {
             console.error("saved check failed", String((err && err.message) || err)));
         }
       }
-      const [settings, channels, s, jobs, baleDownUntil, readPending] =
+      const [settings, channels, s, jobs, , readPending] =
         await Promise.all([
           this.settings(), this.channels(), this.mt(), this.listJobs(),
           this.cachedKv("bale-down-until", 0), this.readPending()]);
       const now = Date.now();
-      const baleDown = baleDownUntil > now;
       // Per-channel order: an upload may not overtake an earlier
       // unfinished job from the same channel. Other channels' small
       // jobs may still pass a large download.
@@ -7443,7 +7451,25 @@ export class MtProtoState {
           await this.deleteJob(j);
         }
       }
-      const readyJob = this.pickReadyJob(jobs, now, baleDown);
+      // Unblock a job queued behind the old false-outage backoff for
+      // an unsupported Bale method (e.g. sendPoll "Not Implemented"):
+      // the native send never landed, so retrying now only runs the
+      // text fallback / permanent path — no duplicate is possible.
+      for (const j of jobs) {
+        if ((j.readyAt || 0) > now && j.error
+            && /not implemented|coming soon|handler not found/i.test(j.error)
+            && !j.unsupportedRetryAt) {
+          j.unsupportedRetryAt = now;
+          j.readyAt = now;
+          j.baleAttempts = 0;
+          await this.saveJob(j, true);
+          await this.del("bale-down-until").catch(() => {});
+          await this.del("bale-outage").catch(() => {});
+          this.baleOutageKnown = false;
+        }
+      }
+      const readyJob = this.pickReadyJob(jobs,
+        now, (await this.cachedKv("bale-down-until", 0)) > now);
       const floodBlocked = (s.floodUntil || 0) > now || (s.backoffUntil || 0) > now;
       const resyncPending = !!(settings.monitoring
         && settings.monitoringResync);
@@ -8886,7 +8912,7 @@ export class MtProtoState {
         stage: j.stage || null, mode: j.mode || null,
         downloaded: (j.files || []).reduce((a, f) => a + (f.downloaded || 0), 0),
         totalSize: j.totalSize || 0, partIdx: j.partIdx || 0,
-        attempts: j.attempts || 0,
+        attempts: j.attempts || 0, error: j.error || null,
       })),
       lockedChannels: channels.filter((c) => c.locked).length,
       totalChannels: channels.length,
@@ -8895,6 +8921,7 @@ export class MtProtoState {
       groupRoutes: routes.length,
       baleRecipients: (await this.recipients())
         .filter((r) => r.enabled !== false).length,
+      baleRecipientsTotal: (await this.recipients()).length,
       groupRoutesEnabled: routes.filter((r) => r.enabled).length,
       tgBotConfigured: this.tgBotConfigured(),
       deferMedia: !!settings.deferMedia,
