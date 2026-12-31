@@ -32,7 +32,7 @@ const RESERVED_TME = new Set([
   "socks", "setlanguage", "iv", "login", "confirmphone", "c", "s",
 ]);
 const CAP_MB_MIN = 1;
-const CAP_MB_MAX = 2000;
+const CAP_MB_MAX = 2048;
 
 function normalizeChannelId(digits, negative) {
   if (negative) return "-" + digits; // "-100..." or a basic-group "-123..."

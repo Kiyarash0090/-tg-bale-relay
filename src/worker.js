@@ -239,8 +239,15 @@ export function isLegacyPackagingJob(job) {
 const PAGE = 8;
 const MONITOR_FAST_MS = 10_000; // near-realtime: monitoring on + >=1 locked
 const MONITOR_SLOW_MS = 55_000; // quota-saving fallback otherwise
-const CAP_CHOICES = [20, 50, 100, 200, 500];
+const CAP_CHOICES = [20, 50, 100, 200, 500, 1024, 2048];
 const DEFAULT_CAP_MB = 100;
+const MAX_CAP_MB = 2048; // 2GB button/manual post-link ceiling
+export function capLabel(capMB) {
+  const cap = Number(capMB) || DEFAULT_CAP_MB;
+  if (cap === 1024) return "1GB";
+  if (cap === 2048) return "2GB";
+  return `${cap}MB`;
+}
 const BALE_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000];
 const BALE_PERMANENT_MAX_ATTEMPTS = 3;
 const QUOTA_RESCUE_LARGE_BYTES = 19_000_000; // >70%: defer above Bale cap size
@@ -4588,7 +4595,7 @@ export class MtProtoState {
     }
     if (job.totalSize > capMB * 1048576) {
       await this.warn(
-        `پست کانال «${job.title}» حجم ${fmtMB(job.totalSize)} دارد و از سقف ${capMB}MB این کانال بیشتر است؛ ارسال نشد.`);
+        `پست کانال «${job.title}» حجم ${fmtMB(job.totalSize)} دارد و از سقف ${capLabel(capMB)} این کانال بیشتر است؛ ارسال نشد.`);
       console.log("job skipped over cap", job.id, job.totalSize);
       await this.deleteJob(job);
       return;
@@ -7071,9 +7078,9 @@ export class MtProtoState {
       await this.enqueue({
         channelId: "saved", title: "پیام‌های ذخیره‌شده", username: null,
         messages: msgs, manualLink: true, shareToOthers: false,
-        manualCapMB: 500,
+        manualCapMB: MAX_CAP_MB,
         manualChannel: { zip: false, zipConfigured: true,
-          capMB: 500, shareToOthers: false },
+          capMB: MAX_CAP_MB, shareToOthers: false },
         readyAt: Date.now(),
       });
     }
@@ -7288,7 +7295,7 @@ export class MtProtoState {
   // Bale bot (or TG bot private chat); fetch via the user session and
   // enqueue through the normal channel pipeline (caption expansion,
   // zip/split/stickers/specials; owner only, never fan-out). Known channels
-  // keep their zip/cap settings; unknown/manual cap is 500MB.
+  // keep their zip/cap settings; unknown/manual cap is 2GB.
   async fetchPostByLink(link) {
     try {
       const channels = await this.channels();
@@ -7338,7 +7345,7 @@ export class MtProtoState {
                 title: chat.title || link.username,
                 username: chat.username || link.username,
                 locked: false, zip: false, zipConfigured: true,
-                capMB: 500, pts: 0, manualOnly: true,
+                capMB: MAX_CAP_MB, pts: 0, manualOnly: true,
                 shareToOthers: false,
               };
               resolved = null;
@@ -7360,7 +7367,7 @@ export class MtProtoState {
               id: String(resolved.peerId), accessHash: "0",
               title: link.username, username: link.username,
               locked: false, zip: false, zipConfigured: true,
-              capMB: 500, pts: 0, manualOnly: true,
+              capMB: MAX_CAP_MB, pts: 0, manualOnly: true,
               shareToOthers: false,
             };
           }
@@ -7373,7 +7380,7 @@ export class MtProtoState {
             title: found.title || link.username,
             username: found.username || link.username,
             locked: false, zip: false, zipConfigured: true,
-            capMB: 500, pts: 0, manualOnly: true, shareToOthers: false,
+            capMB: MAX_CAP_MB, pts: 0, manualOnly: true, shareToOthers: false,
           };
           if (found) await this.put(
             `resolved-channel:${link.username.toLowerCase()}`, ch);
@@ -7418,7 +7425,7 @@ export class MtProtoState {
       const job = await this.enqueue({
         channelId: ch.id, title: ch.title, username: ch.username || null,
         messages: group, manualLink: true, shareToOthers: false,
-        manualCapMB: known ? null : 500,
+        manualCapMB: known ? null : MAX_CAP_MB,
         manualChannel: known ? null : ch,
         readyAt: Date.now(),
       });
@@ -7999,12 +8006,16 @@ export class MtProtoState {
         (c.username ? `@${esc(c.username)}\n` : "") +
         `\nوضعیت: ${c.locked ? "🔒 قفل‌شده" : "🔓 باز"}\n` +
         `زیپ: ${this.zipEnabled(c) ? "🟢 روشن" : "🔴 خاموش"}\n` +
-        `سقف حجم هر پست: ${cap}MB`,
+        `سقف حجم هر پست: ${capLabel(cap)}`,
       markup: { inline_keyboard: [
         [{ text: c.locked ? "🔓 بازکردن قفل" : "🔒 قفل‌کردن", callback_data: `t:${c.id}:${page}:${onlyLocked}:s` }],
         [{ text: this.zipEnabled(c) ? "📦 زیپ: روشن" : "📦 زیپ: خاموش", callback_data: `z:${c.id}:${page}:${onlyLocked}` }],
-        CAP_CHOICES.map((v) => ({
-          text: v === cap ? `✅ ${v}` : `${v}`,
+        CAP_CHOICES.slice(0, 4).map((v) => ({
+          text: v === cap ? `✅ ${capLabel(v)}` : capLabel(v),
+          callback_data: `c:${c.id}:${v}:${page}:${onlyLocked}`,
+        })),
+        CAP_CHOICES.slice(4).map((v) => ({
+          text: v === cap ? `✅ ${capLabel(v)}` : capLabel(v),
           callback_data: `c:${c.id}:${v}:${page}:${onlyLocked}`,
         })),
         [{ text: "⬅️ برگشت به لیست", callback_data: `${onlyLocked ? "lk" : "ch"}:${page}` }],
@@ -8705,9 +8716,14 @@ export class MtProtoState {
     } else if (parts[0] === "c") {
       const c = findChannel(parts[1]);
       if (c) {
-        c.capMB = Number(parts[2]) || DEFAULT_CAP_MB;
-        await this.saveChannels(channels, true);
-        toast = `سقف حجم ${c.capMB}MB شد`;
+        const capMB = Number(parts[2]);
+        if (CAP_CHOICES.includes(capMB)) {
+          c.capMB = capMB;
+          await this.saveChannels(channels, true);
+          toast = `سقف حجم ${capLabel(c.capMB)} شد`;
+        } else {
+          toast = "سقف حجم معتبر نیست";
+        }
         view = this.channelSettings(c, Number(parts[3]) || 0, parts[4] === "1");
       }
     }
@@ -8772,7 +8788,7 @@ export class MtProtoState {
           "حساب خودکار عضو می‌شود و کانال قفل‌شده اضافه می‌شود.\n\n" +
           "⚙️ کنار هر کانال:\n" +
           `• زیپ روشن/خاموش (پیش‌فرض: خاموش)\n` +
-          `• سقف حجم هر پست (پیش‌فرض: ${DEFAULT_CAP_MB}MB)\n` +
+          `• سقف حجم هر پست: 20MB تا 2GB (پیش‌فرض: ${DEFAULT_CAP_MB}MB)\n` +
           "• پسوندهای فشرده‌سازی (پیش‌فرض: .apk) همیشه زیپ رمزدار می‌شوند؛ از منوی اصلی تنظیمشان کن.\n" +
           "• همه زیپ‌ها رمزدارند؛ 🔐 رمز زیپ: 1234\n" +
           "• فایل بزرگ‌تر از ۱۵MB در چند بخش می‌آید: بخش‌های .z01 و .z02 و… و در آخر یک فایل زیپ کوچک؛ همه را در یک پوشه بگذار و فایل زیپ کوچک را با ZArchiver یا RAR یا 7-Zip باز کن تا همه به هم بچسبند و استخراج شوند.\n\n" +
@@ -8785,7 +8801,7 @@ export class MtProtoState {
           "🔘 <b>ارسال با دکمه:</b> اول خلاصه پست رسانه‌ای می‌آید؛ فایل فقط با دکمه «⬇️ دانلود و ارسال» دانلود می‌شود.\n" +
           "📦 فایل چندبخشی (بزرگ‌تر از ۱۵MB) همیشه اول خلاصه و دکمه تأیید/لغو می‌آید و بدون تأیید تو دانلود نمی‌شود.\n" +
           "اگر تا ۲۴ ساعت تأیید نکنی، خلاصه و پست معلق خودکار حذف می‌شوند و دانلود/ارسال نمی‌شود.\n\n" +
-          "🔗 <b>لینک پست تلگرام:</b> لینک t.me را همین‌جا بفرست تا همان پست با آلبوم کامل به بله بیاید.\n\n" +
+          "🔗 <b>لینک پست تلگرام:</b> لینک t.me را همین‌جا بفرست تا همان پست با آلبوم کامل به بله بیاید؛ سقف کانال ناشناخته 2GB است و کانال شناخته‌شده سقف خودش را دارد.\n\n" +
           "⬇️ <b>لینک مستقیم فایل:</b> لینک http/https فایل را بفرست؛ خلاصه و دکمه دانلود می‌آید.\n" +
           "سقف دانلود مستقیم: 500MB.\n\n" +
           "🔒 محتوای لینک دستی و مستقیم فقط برای خودت می‌آید، نه گیرنده‌ها.",
