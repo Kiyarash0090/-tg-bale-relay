@@ -586,6 +586,34 @@ export function crcUpdatePieces(crc, pieces) {
 }
 
 const esc = (s) => String(s ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
+// Bale does NOT accept parse_mode (it renders Markdown and ignores the
+// parameter), so HTML sent to Bale arrives literally: <b> tags visible
+// and &amp; inside URLs, which breaks e.g. t.me/proxy links copied into
+// Telegram. Every Bale-bound HTML string (menus, text posts, summaries,
+// group-relay bodies) is therefore flattened to plain text here: links
+// expand to "label (url)", other tags drop, entities decode AFTER tag
+// stripping so an escaped &lt;b&gt; in the original post stays literal.
+// Telegram-bound text keeps real HTML + parse_mode.
+export function htmlToBaleText(html) {
+  let s = String(html ?? "");
+  s = s.replace(/<a\s+[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi,
+    (_, url, label) => {
+      const text = label.replace(/<[^>]*>/g, "").trim();
+      return !text || text === url ? url : `${text} (${url})`;
+    });
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<[^>]*>/g, "");
+  s = s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/g, (m, e) => {
+    if (e[0] === "#") {
+      const code = e[1] === "x" || e[1] === "X"
+        ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code) : m;
+    }
+    return { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " }[e] || m;
+  });
+  return s;
+}
 const trunc = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
 const fmtMB = (bytes) => `${(bytes / 1048576).toFixed(bytes >= 10485760 ? 0 : 1)}MB`;
 async function sha256Hex(text) {
@@ -1727,7 +1755,7 @@ export class MtProtoState {
     const mins = Math.max(1, Math.round((Date.now() - since) / 60_000));
     try {
       await this.bale("sendMessage", {
-        chat_id: this.adminId(), parse_mode: "HTML",
+        chat_id: this.adminId(),
         text: `✅ بله دوباره در دسترس است؛ ارسال صف ادامه پیدا کرد. ` +
           `(اختلال حدود ${mins} دقیقه)`,
       });
@@ -2361,8 +2389,10 @@ export class MtProtoState {
     return { deleted, total: ids.length };
   }
   async baleSend(text, markup, chatId) {
+    // Callers pass HTML; Bale ignores parse_mode, so flatten first
+    // (see htmlToBaleText) or tags/&amp; arrive literally.
     return this.bale("sendMessage", {
-      chat_id: chatId || this.adminId(), text, parse_mode: "HTML",
+      chat_id: chatId || this.adminId(), text: htmlToBaleText(text),
       ...(markup ? { reply_markup: markup } : {}),
     });
   }
@@ -2731,9 +2761,13 @@ export class MtProtoState {
   }
 
   async relaySendText(job, text, replyTo) {
+    // Body is HTML: Telegram renders it, Bale would show it raw.
+    const toBale = job.direction === "tg2bale";
     const payload = {
-      chat_id: job.destChat, text: text.slice(0, 4096),
-      parse_mode: "HTML", disable_web_page_preview: true,
+      chat_id: job.destChat,
+      text: (toBale ? htmlToBaleText(text) : text).slice(0, 4096),
+      ...(toBale ? {} : { parse_mode: "HTML" }),
+      disable_web_page_preview: true,
       ...(replyTo ? { reply_to_message_id: replyTo } : {}),
     };
     try {
@@ -2762,7 +2796,9 @@ export class MtProtoState {
     const files = (job.files || []).filter((f) => !f.tooBig);
     const tooBig = (job.files || []).filter((f) => f.tooBig);
     const sentIds = [];
-    let caption = job.body ? job.body.slice(0, 1024) : null;
+    let caption = job.body
+      ? (destIsBale ? htmlToBaleText(job.body) : job.body).slice(0, 1024)
+      : null;
     if (destIsBale && files.some((f) => f.kind === "video_note")) {
       caption = [caption, "🎥 ویدیومسیج"].filter(Boolean).join("\n\n").slice(0, 1024);
     }
@@ -2773,7 +2809,7 @@ export class MtProtoState {
           const h = job.baleCache[i];
           const payload = { chat_id: job.destChat, [h.field]: h.fileId };
           if (i === 0 && caption && h.method !== "sendSticker") {
-            payload.caption = caption; payload.parse_mode = "HTML";
+            payload.caption = caption; // Bale: plain text, no parse_mode
           }
           if (i === 0 && replyTo) payload.reply_to_message_id = replyTo;
           const result = await this.bale(h.method, payload);
@@ -2821,7 +2857,9 @@ export class MtProtoState {
       const sp = specialPayload(job.special, destIsBale);
       const method = sp ? sp.method : "sendMessage";
       const payload = sp ? sp.payload
-        : { text: esc(specialFallbackText(job.special) || "پیام ویژه") };
+        : { text: destIsBale
+            ? (specialFallbackText(job.special) || "پیام ویژه")
+            : esc(specialFallbackText(job.special) || "پیام ویژه") };
       try {
         const result = await send(method, {
           chat_id: job.destChat, ...payload,
@@ -2877,7 +2915,7 @@ export class MtProtoState {
           return {
             type: f.kind, media: `attach://file${i}`,
             ...(start === 0 && i === 0 && caption
-              ? { caption, parse_mode: "HTML" } : {}),
+              ? { caption, ...(destIsBale ? {} : { parse_mode: "HTML" }) } : {}),
           };
         });
         form.append("media", JSON.stringify(media));
@@ -2926,7 +2964,7 @@ export class MtProtoState {
           form.append("chat_id", job.destChat);
           if (i === 0 && caption && method !== "sendSticker") {
             form.append("caption", caption);
-            form.append("parse_mode", "HTML");
+            if (!destIsBale) form.append("parse_mode", "HTML");
           }
           if (method === "sendSticker" && file.emoji) form.append("emoji", file.emoji);
           if (file.duration && (method === "sendVideo" || method === "sendAudio"
@@ -2969,7 +3007,8 @@ export class MtProtoState {
         }
         // Sticker carries no caption: attribution follows as text.
         if (i === 0 && caption && file.sticker) {
-          const note = await this.relaySendText(job, caption, null);
+          // job.body (HTML), not caption: relaySendText converts for Bale.
+          const note = await this.relaySendText(job, job.body, null);
           if (note && note.message_id !== undefined) sentIds.push(note.message_id);
         }
       }
@@ -6150,7 +6189,7 @@ export class MtProtoState {
       const sp = specialPayload(special, true);
       const method = sp ? sp.method : "sendMessage";
       const payload = sp ? sp.payload
-        : { text: esc(specialFallbackText(special) || "پیام ویژه") };
+        : { text: specialFallbackText(special) || "پیام ویژه" };
       try {
         const result = await this.bale(method, {
           chat_id: this.adminId(), ...payload,
@@ -8738,7 +8777,7 @@ export class MtProtoState {
       try {
         result = await this.bale("editMessageText", {
           chat_id: cb.message.chat.id, message_id: cb.message.message_id,
-          text: view.text, parse_mode: "HTML", reply_markup: view.markup,
+          text: htmlToBaleText(view.text), reply_markup: view.markup,
         });
       } catch {
         result = await send(view.text, view.markup);
