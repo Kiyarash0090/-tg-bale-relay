@@ -903,6 +903,8 @@ function parseChatObject(r, out) {
       broadcast: Boolean(flags & (1 << 5)),
       forum: Boolean(flags & (1 << 30)),
       left: Boolean(flags & (1 << 2)),
+      min: Boolean(flags & (1 << 12)),
+      flags,
     };
     if (accessHash !== null && !entry.left) out.channels.push(entry);
     if (out.chats) out.chats.push(entry);
@@ -921,6 +923,8 @@ function parseChatObject(r, out) {
       id, accessHash: null, title, username: null, kind: "chat",
       isGroup: true, broadcast: false, forum: false,
       left: Boolean(flags & (1 << 2)),
+      min: Boolean(flags & (1 << 12)),
+      flags,
     };
     if (!entry.left) out.channels.push(entry);
     if (out.chats) out.chats.push(entry);
@@ -1098,12 +1102,36 @@ export function parseResolvedPeer(data) {
   const ctor = r.u32();
   if (ctor !== 0x7f077ad9) throw new Error(`unknown resolvedPeer ${ctor.toString(16)}`);
   const peer = parsePeer(r);
-  const out = { channels: [], peerAccess: new Map() };
+  const out = { channels: [], chats: [], peerAccess: new Map() };
   let n = r.vectorHeader();
   for (let i = 0; i < n; i++) parseChatObject(r, out);
   n = r.vectorHeader();
   for (let i = 0; i < n; i++) parseUserObject(r, out);
-  return { peerKind: peer.kind, peerId: peer.id, channels: out.channels };
+  return { peerKind: peer.kind, peerId: peer.id,
+    channels: out.channels, chats: out.chats };
+}
+
+// contacts.search#11f812d8 q:string limit:int = contacts.Found
+export function encodeContactsSearch(q, limit = 5) {
+  return new Writer().uint(0x11f812d8).string(String(q || ""))
+    .int(limit).result();
+}
+// contacts.found#b3134d9d my_results:Vector<Peer> results:Vector<Peer>
+//   chats:Vector<Chat> users:Vector<User>
+export function parseContactsFound(data) {
+  const r = new Reader(data);
+  const ctor = r.u32();
+  if (ctor !== 0xb3134d9d) throw new Error(`unknown contacts.found ${ctor.toString(16)}`);
+  let n = r.vectorHeader();
+  for (let i = 0; i < n; i++) parsePeer(r);
+  n = r.vectorHeader();
+  for (let i = 0; i < n; i++) parsePeer(r);
+  const out = { channels: [], chats: [], peerAccess: new Map() };
+  n = r.vectorHeader();
+  for (let i = 0; i < n; i++) parseChatObject(r, out);
+  n = r.vectorHeader();
+  for (let i = 0; i < n; i++) parseUserObject(r, out);
+  return { channels: out.channels, chats: out.chats };
 }
 
 // Parse updates.difference* result.

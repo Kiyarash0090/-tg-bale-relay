@@ -23,6 +23,7 @@ import {
   parseDifference, parseChannelDifference,
   parseGetState, parseExportedAuthorization, parseUploadFile, parseChannelMessages,
   encodeResolveUsername, parseResolvedPeer,
+  encodeContactsSearch, parseContactsFound,
   encodeJoinChannel, encodeImportChatInvite, encodeGetHistory,
   encodeSendMessageSelf, encodeSendMediaSelf,
   encodeUploadSaveFilePart, encodeUploadSaveBigFilePart,
@@ -586,34 +587,17 @@ export function crcUpdatePieces(crc, pieces) {
 }
 
 const esc = (s) => String(s ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
-// Bale does NOT accept parse_mode (it renders Markdown and ignores the
-// parameter), so HTML sent to Bale arrives literally: <b> tags visible
-// and &amp; inside URLs, which breaks e.g. t.me/proxy links copied into
-// Telegram. Every Bale-bound HTML string (menus, text posts, summaries,
-// group-relay bodies) is therefore flattened to plain text here: links
-// expand to "label (url)", other tags drop, entities decode AFTER tag
-// stripping so an escaped &lt;b&gt; in the original post stays literal.
-// Telegram-bound text keeps real HTML + parse_mode.
-export function htmlToBaleText(html) {
-  let s = String(html ?? "");
-  s = s.replace(/<a\s+[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi,
-    (_, url, label) => {
-      const text = label.replace(/<[^>]*>/g, "").trim();
-      return !text || text === url ? url : `${text} (${url})`;
-    });
-  s = s.replace(/<br\s*\/?>/gi, "\n");
-  s = s.replace(/<[^>]*>/g, "");
-  s = s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/g, (m, e) => {
-    if (e[0] === "#") {
-      const code = e[1] === "x" || e[1] === "X"
-        ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code) : m;
-    }
-    return { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " }[e] || m;
-  });
-  return s;
-}
+// Bale does not render parse_mode=HTML: it shows the markup literally,
+// which breaks links like t.me/proxy?...&amp;port=... . Every Bale-bound
+// text/caption is flattened to plain text at the bale() boundary:
+// tags stripped first (escaped user text like &lt;b&gt; survives),
+// entities unescaped last (&amp; -> & restores proxy links).
+const htmlToPlain = (s) => String(s ?? "")
+  .replace(/<br\s*\/?>/gi, "\n")
+  .replace(/<[^>]+>/g, "")
+  .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+  .replace(/&quot;/g, '"').replace(/&#0?39;/g, "'")
+  .replace(/&amp;/g, "&");
 const trunc = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
 const fmtMB = (bytes) => `${(bytes / 1048576).toFixed(bytes >= 10485760 ? 0 : 1)}MB`;
 async function sha256Hex(text) {
@@ -1594,6 +1578,17 @@ export class MtProtoState {
       ? `https://t.me/${username}${msgId ? `/${msgId}` : ""}`
       : `https://t.me/c/${channelId}${msgId ? `/${msgId}` : ""}`;
   }
+  // Bale-Markdown hyperlink to the original Telegram post, appended as
+  // the very last line of every forwarded post (text and caption).
+  postHyperlink(job) {
+    const msgId = (job.messages && job.messages[0] && job.messages[0].id)
+      || job.id;
+    if (!job.channelId && !job.username) return "";
+    const url = job.directUrl
+      || this.postLinkFor(job.channelId, job.username, msgId);
+    const safe = url.replace(/\(/g, "%28").replace(/\)/g, "%29");
+    return `🔗 [مشاهده پست در تلگرام](${safe})`;
+  }
   // Link to the post this one replies to (same channel unless the
   // reply header names another peer). Empty when not a reply.
   replyLinkFor(job) {
@@ -1661,6 +1656,41 @@ export class MtProtoState {
 
   // ---------- Bale API ----------
   async bale(method, payload, form) {
+    // Plain text only for Bale (see htmlToPlain): drop parse_mode and
+    // flatten text/caption/media captions on every send path.
+    if (payload && typeof payload === "object") {
+      if ("parse_mode" in payload) delete payload.parse_mode;
+      if (typeof payload.text === "string") payload.text = htmlToPlain(payload.text);
+      if (typeof payload.caption === "string") payload.caption = htmlToPlain(payload.caption);
+      if (Array.isArray(payload.media)) {
+        for (const item of payload.media) {
+          if (item && typeof item === "object") {
+            delete item.parse_mode;
+            if (typeof item.caption === "string") item.caption = htmlToPlain(item.caption);
+          }
+        }
+      }
+    }
+    if (form) {
+      if (form.has("parse_mode")) form.delete("parse_mode");
+      const formCaption = form.get("caption");
+      if (typeof formCaption === "string") form.set("caption", htmlToPlain(formCaption));
+      const formMedia = form.get("media");
+      if (typeof formMedia === "string") {
+        try {
+          const media = JSON.parse(formMedia);
+          if (Array.isArray(media)) {
+            for (const item of media) {
+              if (item && typeof item === "object") {
+                delete item.parse_mode;
+                if (typeof item.caption === "string") item.caption = htmlToPlain(item.caption);
+              }
+            }
+            form.set("media", JSON.stringify(media));
+          }
+        } catch { /* leave malformed media untouched */ }
+      }
+    }
     if (!this.env.BALE_BOT_TOKEN) {
       const err = new Error(`bale ${method}: BALE_BOT_TOKEN not set`);
       err.baleMethod = method; err.baleStatus = 0; // transient: queue waits
@@ -1755,7 +1785,7 @@ export class MtProtoState {
     const mins = Math.max(1, Math.round((Date.now() - since) / 60_000));
     try {
       await this.bale("sendMessage", {
-        chat_id: this.adminId(),
+        chat_id: this.adminId(), parse_mode: "HTML",
         text: `✅ بله دوباره در دسترس است؛ ارسال صف ادامه پیدا کرد. ` +
           `(اختلال حدود ${mins} دقیقه)`,
       });
@@ -2205,7 +2235,7 @@ export class MtProtoState {
           r.status = "error";
           if (!r.warned) {
             r.warned = true;
-            await this.warn(
+            await this.warnPost(job,
               `ارسال پست کانال «${job.title}» به گیرنده ${r.title || r.id} (${r.id}) ناموفق بود: ${desc.slice(0, 140)}`)
               .catch(() => {});
           }
@@ -2389,16 +2419,26 @@ export class MtProtoState {
     return { deleted, total: ids.length };
   }
   async baleSend(text, markup, chatId) {
-    // Callers pass HTML; Bale ignores parse_mode, so flatten first
-    // (see htmlToBaleText) or tags/&amp; arrive literally.
     return this.bale("sendMessage", {
-      chat_id: chatId || this.adminId(), text: htmlToBaleText(text),
+      chat_id: chatId || this.adminId(), text, parse_mode: "HTML",
       ...(markup ? { reply_markup: markup } : {}),
     });
   }
   async warn(text) {
     try {
       const result = await this.baleSend(`⚠️ ${esc(text)}`);
+      await this.recordDelivery(null, "sendMessage(warn)", result);
+    } catch (err) {
+      console.error("bale warn failed", String((err && err.message) || err));
+    }
+  }
+  // Warning about a specific post: same text, with the post hyperlink
+  // as the very last line (errors, over-cap skips, failed recipients).
+  async warnPost(job, text) {
+    const link = this.postHyperlink(job);
+    try {
+      const result = await this.baleSend(
+        `⚠️ ${esc(text)}${link ? `\n\n${link}` : ""}`);
       await this.recordDelivery(null, "sendMessage(warn)", result);
     } catch (err) {
       console.error("bale warn failed", String((err && err.message) || err));
@@ -2761,13 +2801,9 @@ export class MtProtoState {
   }
 
   async relaySendText(job, text, replyTo) {
-    // Body is HTML: Telegram renders it, Bale would show it raw.
-    const toBale = job.direction === "tg2bale";
     const payload = {
-      chat_id: job.destChat,
-      text: (toBale ? htmlToBaleText(text) : text).slice(0, 4096),
-      ...(toBale ? {} : { parse_mode: "HTML" }),
-      disable_web_page_preview: true,
+      chat_id: job.destChat, text: text.slice(0, 4096),
+      parse_mode: "HTML", disable_web_page_preview: true,
       ...(replyTo ? { reply_to_message_id: replyTo } : {}),
     };
     try {
@@ -2796,9 +2832,7 @@ export class MtProtoState {
     const files = (job.files || []).filter((f) => !f.tooBig);
     const tooBig = (job.files || []).filter((f) => f.tooBig);
     const sentIds = [];
-    let caption = job.body
-      ? (destIsBale ? htmlToBaleText(job.body) : job.body).slice(0, 1024)
-      : null;
+    let caption = job.body ? job.body.slice(0, 1024) : null;
     if (destIsBale && files.some((f) => f.kind === "video_note")) {
       caption = [caption, "🎥 ویدیومسیج"].filter(Boolean).join("\n\n").slice(0, 1024);
     }
@@ -2809,7 +2843,7 @@ export class MtProtoState {
           const h = job.baleCache[i];
           const payload = { chat_id: job.destChat, [h.field]: h.fileId };
           if (i === 0 && caption && h.method !== "sendSticker") {
-            payload.caption = caption; // Bale: plain text, no parse_mode
+            payload.caption = caption; payload.parse_mode = "HTML";
           }
           if (i === 0 && replyTo) payload.reply_to_message_id = replyTo;
           const result = await this.bale(h.method, payload);
@@ -2857,9 +2891,7 @@ export class MtProtoState {
       const sp = specialPayload(job.special, destIsBale);
       const method = sp ? sp.method : "sendMessage";
       const payload = sp ? sp.payload
-        : { text: destIsBale
-            ? (specialFallbackText(job.special) || "پیام ویژه")
-            : esc(specialFallbackText(job.special) || "پیام ویژه") };
+        : { text: esc(specialFallbackText(job.special) || "پیام ویژه") };
       try {
         const result = await send(method, {
           chat_id: job.destChat, ...payload,
@@ -2915,7 +2947,7 @@ export class MtProtoState {
           return {
             type: f.kind, media: `attach://file${i}`,
             ...(start === 0 && i === 0 && caption
-              ? { caption, ...(destIsBale ? {} : { parse_mode: "HTML" }) } : {}),
+              ? { caption, parse_mode: "HTML" } : {}),
           };
         });
         form.append("media", JSON.stringify(media));
@@ -2964,7 +2996,7 @@ export class MtProtoState {
           form.append("chat_id", job.destChat);
           if (i === 0 && caption && method !== "sendSticker") {
             form.append("caption", caption);
-            if (!destIsBale) form.append("parse_mode", "HTML");
+            form.append("parse_mode", "HTML");
           }
           if (method === "sendSticker" && file.emoji) form.append("emoji", file.emoji);
           if (file.duration && (method === "sendVideo" || method === "sendAudio"
@@ -3007,8 +3039,7 @@ export class MtProtoState {
         }
         // Sticker carries no caption: attribution follows as text.
         if (i === 0 && caption && file.sticker) {
-          // job.body (HTML), not caption: relaySendText converts for Bale.
-          const note = await this.relaySendText(job, job.body, null);
+          const note = await this.relaySendText(job, caption, null);
           if (note && note.message_id !== undefined) sentIds.push(note.message_id);
         }
       }
@@ -4633,7 +4664,7 @@ export class MtProtoState {
       job.captionFollowUpSent = false;
     }
     if (job.totalSize > capMB * 1048576) {
-      await this.warn(
+      await this.warnPost(job,
         `پست کانال «${job.title}» حجم ${fmtMB(job.totalSize)} دارد و از سقف ${capLabel(capMB)} این کانال بیشتر است؛ ارسال نشد.`);
       console.log("job skipped over cap", job.id, job.totalSize);
       await this.deleteJob(job);
@@ -5790,7 +5821,7 @@ export class MtProtoState {
     const body = [prefix,
       job.captionShort !== undefined ? job.captionShort : job.caption,
       replyLinkLine(this.replyLinkFor(job)),
-      roundNote, priorityLine, extra]
+      roundNote, priorityLine, extra, this.postHyperlink(job)]
       .filter(Boolean).join("\n");
     const full = body ? `${head}\n\n${body}` : head;
     if (full.length <= 1024) return full;
@@ -6169,7 +6200,9 @@ export class MtProtoState {
           + (prefix ? `\n${esc(prefix)}` : "")
           + (job.caption ? `\n\n${esc(job.caption)}` : "")
           + (this.replyLinkFor(job)
-            ? `\n${esc(replyLinkLine(this.replyLinkFor(job)))}` : "");
+            ? `\n${esc(replyLinkLine(this.replyLinkFor(job)))}` : "")
+          + (this.postHyperlink(job)
+            ? `\n\n${this.postHyperlink(job)}` : "");
         const chunks = [];
         for (let i = 0; i < full.length; i += 3800) chunks.push(full.slice(i, i + 3800));
         const result = await this.baleSend(chunks[job.textIdx] || chunks[0],
@@ -6189,7 +6222,7 @@ export class MtProtoState {
       const sp = specialPayload(special, true);
       const method = sp ? sp.method : "sendMessage";
       const payload = sp ? sp.payload
-        : { text: specialFallbackText(special) || "پیام ویژه" };
+        : { text: esc(specialFallbackText(special) || "پیام ویژه") };
       try {
         const result = await this.bale(method, {
           chat_id: this.adminId(), ...payload,
@@ -6780,7 +6813,7 @@ export class MtProtoState {
     console.error("job parked", job.id, job.error);
     const fbNote = /permission_denied|forbidden/i.test(job.error || "")
       ? " (همه بسته‌بندی‌های جایگزین بله هم امتحان شد و رد شد)" : "";
-    await this.warn(`ارسال پست کانال «${job.title}» به‌علت خطای دائمی متوقف و ثبت شد: ${job.error}${fbNote}`);
+    await this.warnPost(job, `ارسال پست کانال «${job.title}» به‌علت خطای دائمی متوقف و ثبت شد: ${job.error}${fbNote}`);
     await this.deleteJob(job);
   }
 
@@ -6954,7 +6987,9 @@ export class MtProtoState {
       } else {
         found = channels.find((c) => c.username
           && c.username.toLowerCase() === parsed.value.toLowerCase()) || null;
-        if (!found) {
+        // A saved entry with no usable hash (locked but never joined)
+        // must not shadow a fresh resolve, which carries the hash.
+        if (!found || String(found.accessHash || "0") === "0") {
           const resolved = await this.rpc(
             encodeResolveUsername(parsed.value),
             { decode: parseResolvedPeer });
@@ -6972,12 +7007,59 @@ export class MtProtoState {
           }
         }
       }
+      // Resolved "min" channels carry accessHash 0 and no membership:
+      // fetch the real hash first, otherwise join is skipped and the
+      // channel is saved locked but inaccessible (CHANNEL_PRIVATE on
+      // every post fetch).
+      if (found.kind !== "chat"
+          && String(found.accessHash || "0") === "0"
+          && parsed.kind === "username") {
+        // resolveUsername returned a min channel (no access hash);
+        // contacts.search usually carries the full hash.
+        try {
+          const res = await this.rpc(
+            encodeContactsSearch(parsed.value, 5),
+            { decode: parseContactsFound });
+          console.log("contacts search", parsed.value,
+            (res.chats || []).map((c) =>
+              `${c.id}:${c.accessHash ? "hash" : "nohash"}:min=${!!c.min}:left=${!!c.left}`).join(","));
+          // Search results are left=true (not joined) so they are
+          // filtered out of channels; take the hash from chats.
+          const real = (res.chats || []).find(
+            (c) => String(c.id) === String(found.id) && c.accessHash)
+            || (res.channels || []).find((c) => c.username
+              && c.username.toLowerCase() === parsed.value.toLowerCase());
+          if (real) found = { ...found, ...real,
+            accessHash: String(real.accessHash) };
+        } catch (err) {
+          console.log("contacts search failed",
+            String((err && err.message) || err).slice(0, 120));
+        }
+      }
+      if (found.kind !== "chat"
+          && String(found.accessHash || "0") === "0") {
+        try {
+          const res = await this.rpc(encodeGetChannels(found.id, 0),
+            { decode: parseChats });
+          const real = (res.channels || []).find(
+            (c) => String(c.id) === String(found.id))
+            || (res.channels || [])[0];
+          if (real && String(real.accessHash || "0") !== "0") {
+            found = { ...found, ...real,
+              accessHash: String(real.accessHash) };
+          }
+        } catch (err) {
+          console.log("getChannels hash fetch failed",
+            String((err && err.message) || err).slice(0, 120));
+        }
+      }
       // Auto-join (no-op error if already member is fine). For a
       // numeric-id add where we only have a zero hash, still try:
       // joining is the whole point when the account is not a member.
-      if (found.kind !== "chat"
-          && (String(found.accessHash || "0") !== "0" || found.joinByIdOnly
-            || parsed.kind === "id")) {
+      console.log("add channel join", found.id, found.kind,
+        "hash", String(found.accessHash || "0") === "0" ? "zero" : "set",
+        "left", !!found.left);
+      if (found.kind !== "chat") {
         const joinRes = await this.rpc(
           encodeJoinChannel(found.id, found.accessHash || 0),
           { decode: parseUpdates }).catch((err) => {
@@ -7033,8 +7115,11 @@ export class MtProtoState {
       if (/INVITE_HASH_EXPIRED|INVITE_HASH_INVALID/.test(text2)) {
         return { ok: false, error: "لینک دعوت معتبر نیست یا منقضی شده است." };
       }
-      if (/JOIN_BY_ID_FAILED|CHANNEL_INVALID|ACCESS_HASH_INVALID|PEER_ID_INVALID/.test(text2)) {
+      if (/JOIN_BY_ID_FAILED/.test(text2)) {
         return { ok: false, error: "با شناسه عددی تنها نتوانستم عضوش شوم؛ تلگرام برای عضویت یوزرنیم یا لینک لازم دارد. یوزرنیم (@name) یا لینک t.me کانال را بفرست تا خودکار عضو شوم." };
+      }
+      if (/CHANNEL_INVALID|ACCESS_HASH_INVALID|PEER_ID_INVALID|CHANNEL_PRIVATE/.test(text2)) {
+        return { ok: false, error: `عضویت در کانال ناموفق بود: ${text2.slice(0, 120)}` };
       }
       if (/CHANNEL_PRIVATE|USER_NOT_PARTICIPANT|CHAT_ADMIN_REQUIRED/.test(text2)) {
         return { ok: false, error: "این کانال/گروه خصوصی است و بدون لینک دعوت نمی‌شود عضوش شد." };
@@ -7222,6 +7307,12 @@ export class MtProtoState {
         ...init, redirect: "manual",
         headers: { "user-agent": "Mozilla/5.0", ...(init.headers || {}) },
       }, 60_000);
+      if (res.status >= 500 && hop < 3) {
+        // Origin hiccup (e.g. Cloudflare 522): retry a few times.
+        await res.body?.cancel().catch(() => {});
+        await new Promise((r) => setTimeout(r, 2000 * (hop + 1)));
+        continue;
+      }
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         const loc = res.headers.get("location");
         await res.body?.cancel().catch(() => {});
@@ -7426,9 +7517,42 @@ export class MtProtoState {
         }
       }
       if (!ch) return { ok: false, error: "لینک پست معتبر نیست." };
-      const messages = await this.rpc(
-        encodeGetChannelMessages(ch.id, ch.accessHash, [link.msgId]),
-        { decode: parseChannelMessages });
+      let messages;
+      try {
+        messages = await this.rpc(
+          encodeGetChannelMessages(ch.id, ch.accessHash, [link.msgId]),
+          { decode: parseChannelMessages });
+      } catch (err) {
+        // Channel saved locked but never actually joined (zero-hash
+        // resolve): join now with a fresh hash and retry once.
+        if (!/CHANNEL_PRIVATE|CHANNEL_INVALID|USER_NOT_PARTICIPANT/
+          .test(String((err && err.message) || err))) throw err;
+        // Min-channel resolve carries no hash; contacts.search does
+        // (left=true, so read it from chats, not channels).
+        if (link.username) {
+          const res = await this.rpc(
+            encodeContactsSearch(link.username, 5),
+            { decode: parseContactsFound }).catch(() => null);
+          const real = res && (res.chats || []).find(
+            (c) => String(c.id) === String(ch.id) && c.accessHash);
+          if (real) ch = { ...ch, accessHash: String(real.accessHash),
+            title: real.title || ch.title };
+        }
+        await this.rpc(encodeJoinChannel(ch.id, ch.accessHash || 0),
+          { decode: parseUpdates }).catch((e) => {
+            if (!/USER_ALREADY_PARTICIPANT|already/i
+              .test(String(e.message || ""))) throw e;
+          });
+        const fresh = await this.channels();
+        const entry = fresh.find((c) => String(c.id) === String(ch.id));
+        if (entry && String(ch.accessHash || "0") !== "0") {
+          entry.accessHash = String(ch.accessHash);
+          await this.saveChannels(fresh);
+        }
+        messages = await this.rpc(
+          encodeGetChannelMessages(ch.id, ch.accessHash, [link.msgId]),
+          { decode: parseChannelMessages });
+      }
       const main = messages.find((m) => m && m.id === link.msgId);
       console.log("post link messages", ch.id, link.msgId,
         messages.filter((m) => m && m.id).map((m) => m.id).join(","));
@@ -8777,7 +8901,7 @@ export class MtProtoState {
       try {
         result = await this.bale("editMessageText", {
           chat_id: cb.message.chat.id, message_id: cb.message.message_id,
-          text: htmlToBaleText(view.text), reply_markup: view.markup,
+          text: view.text, parse_mode: "HTML", reply_markup: view.markup,
         });
       } catch {
         result = await send(view.text, view.markup);

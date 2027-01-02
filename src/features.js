@@ -516,7 +516,12 @@ export function summaryText({
   const reply = replyLinkLine(replyLink);
   if (reply) lines.push(reply);
   const cleanPostLink = typeof postLink === "string" ? postLink.trim() : "";
-  if (cleanPostLink) lines.push(`🔗 ${cleanPostLink}`);
+  // Last line, Bale-Markdown hyperlink (Bale renders [text](url) with no
+  // parse_mode). Parens in the URL would break the link, encode them.
+  if (cleanPostLink) {
+    const safeUrl = cleanPostLink.replace(/\(/g, "%28").replace(/\)/g, "%29");
+    lines.push(`🔗 [مشاهده پست در تلگرام](${safeUrl})`);
+  }
 
   return lines.join("\n");
 }
